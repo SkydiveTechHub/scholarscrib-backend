@@ -7,6 +7,7 @@ from typing import Annotated, Literal
 from fastapi import APIRouter, Depends, Header, Query
 
 from app.ai.core.sse import sse_response
+from app.ai.tutor.quiz import get_quiz_state, grade_quiz_answer
 from app.ai.tutor.service import (
     CreateTutorThreadService,
     DeleteTutorThreadService,
@@ -16,12 +17,14 @@ from app.ai.tutor.service import (
     PostTutorMessageService,
     TutorFeedbackService,
     open_run_replay,
+    owned_thread,
     prepare_new_thread_stream,
     resume_tutor_action,
     start_message_run,
     start_new_thread_run,
     stop_tutor_stream,
     stream_resume_tutor_action,
+    validate_resume,
 )
 from app.ai.tutor.time_travel import (
     fork_from_checkpoint,
@@ -47,6 +50,7 @@ from app.api.schemas import (
     TutorReplayIn,
     TutorStreamStopIn,
     TutorThreadCreateIn,
+    TutorUiEventIn,
 )
 from app.database.db import AnSession
 
@@ -197,6 +201,37 @@ async def rejoin_run_stream(
     return await sse_response(events)
 
 
+@router.post("/threads/{thread_id}/ui-events")
+async def ui_event(
+    thread_id: str,
+    body: TutorUiEventIn,
+    session: AnSession,
+    student: Annotated[StudentPrincipal, Depends(require_student)],
+):
+    """A student's action inside a chat surface (today: answering a quiz)."""
+    await owned_thread(session, student.id, thread_id)
+    return await grade_quiz_answer(
+        session,
+        student.id,
+        thread_id,
+        body.quizId,
+        body.questionIndex,
+        body.choiceIndex,
+    )
+
+
+@router.get("/threads/{thread_id}/quizzes/{quiz_id}")
+async def quiz_state(
+    thread_id: str,
+    quiz_id: str,
+    session: AnSession,
+    student: Annotated[StudentPrincipal, Depends(require_student)],
+):
+    """Answers given so far, so a reloaded chat redraws the quiz as it was."""
+    await owned_thread(session, student.id, thread_id)
+    return await get_quiz_state(session, student.id, thread_id, quiz_id)
+
+
 @router.post("/threads/{thread_id}/actions/resume")
 async def resume_action(
     thread_id: str,
@@ -206,6 +241,7 @@ async def resume_action(
 ):
     """Approve or reject a pending study-plan card. Optional SSE when stream=true."""
     if body.stream:
+        await validate_resume(session, student.id, thread_id, body)
         return await sse_response(
             stream_resume_tutor_action(student.id, thread_id, body)
         )

@@ -36,6 +36,8 @@ _TOOL_SUMMARIES = {
     "get_dashboard_summary": "Checking your dashboard…",
     "get_performance_summary": "Checking your progress…",
     "get_topic_standings": "Checking your topic standings…",
+    "search_study_material": "Looking through lesson notes…",
+    "create_quiz": "Writing your quiz…",
     "create_study_plan": "Preparing a study plan…",
     "update_study_plan": "Preparing a study plan change…",
     "delete_study_plan": "Preparing to archive a study plan…",
@@ -184,11 +186,10 @@ def is_stale_run(active: dict | None, *, now: datetime | None = None) -> bool:
     return (current - seen).total_seconds() > _STALE_AFTER_SECONDS
 
 
-def partial_from_events(frames: list) -> tuple[str, list, list]:
-    """Rebuild the visible turn from a stored SSE log. No tool inputs."""
+def partial_from_events(frames: list) -> tuple[str, list]:
+    """Rebuild the visible text and tool steps from a stored SSE log."""
     text_parts: list[str] = []
     final: str | None = None
-    ui: list = []
     tools: dict[str, dict] = {}
     for frame in frames:
         if not isinstance(frame, dict):
@@ -200,8 +201,6 @@ def partial_from_events(frames: list) -> tuple[str, list, list]:
             text_parts.append(str(data.get("text") or ""))
         elif event == "assistantMessage":
             final = str(data.get("content") or "")
-            if isinstance(data.get("ui"), list):
-                ui = [item for item in data["ui"] if isinstance(item, dict)]
             if isinstance(data.get("tools"), list):
                 for item in data["tools"]:
                     if isinstance(item, dict) and item.get("id"):
@@ -211,14 +210,6 @@ def partial_from_events(frames: list) -> tuple[str, list, list]:
                             "phase": item.get("phase"),
                             "summary": item.get("summary"),
                         }
-        elif event == "ui" and data.get("id"):
-            ui.append(
-                {
-                    "id": data.get("id"),
-                    "component": data.get("component"),
-                    "props": data.get("props"),
-                }
-            )
         elif event == "tool" and data.get("id"):
             tools[str(data["id"])] = {
                 "id": data.get("id"),
@@ -227,4 +218,24 @@ def partial_from_events(frames: list) -> tuple[str, list, list]:
                 "summary": data.get("summary"),
             }
     content = final if final is not None else "".join(text_parts).strip()
-    return content, ui, list(tools.values())
+    return content, list(tools.values())
+
+
+def a2ui_from_events(frames: list) -> list[dict]:
+    """Rebuild a turn's A2UI messages from a stored SSE log, in order.
+
+    The final ``assistantMessage`` is authoritative when it carries ``a2ui``
+    (it is empty when the output guard replaced the reply).
+    """
+    messages: list[dict] = []
+    for frame in frames:
+        if not isinstance(frame, dict) or not isinstance(frame.get("data"), dict):
+            continue
+        data = frame["data"]
+        event = frame.get("event")
+        if event == "a2ui" and isinstance(data.get("messages"), list):
+            messages.extend(m for m in data["messages"] if isinstance(m, dict))
+        elif event == "assistantMessage" and "a2ui" in data:
+            final = data.get("a2ui")
+            messages = [m for m in final if isinstance(m, dict)] if final else []
+    return messages

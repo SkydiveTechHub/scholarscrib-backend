@@ -30,6 +30,12 @@ def rows(data: dict, key: str) -> list[dict]:
     )
 
 
+def sub(data: dict, key: str) -> dict:
+    """The nested object under ``key``, or an empty one."""
+    value = data.get(key)
+    return value if isinstance(value, dict) else {}
+
+
 def day(value: Any) -> str:
     """The date part of an ISO timestamp."""
     return str(value)[:10] if value else "-"

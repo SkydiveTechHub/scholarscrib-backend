@@ -20,6 +20,7 @@ from app.ai.core.decisions import (
     decide_worth_remembering,
     order_by_noul_scores,
 )
+from app.ai.core.genui import a2ui_prompt
 from app.ai.core.guardrails import (
     apply_output_guard,
     guard_output,
@@ -38,11 +39,12 @@ from app.ai.tutor.prompts import (
     CHITCHAT_SYSTEM,
     GRADE_PROMPT,
     INTENT_PROMPT,
+    INTENT_QUIZ_LINE,
     NO_CONTEXT_HINT,
     REMEMBER_PROMPT,
     REWRITE_PROMPT,
     SUMMARIZE_PROMPT,
-    TUTOR_SYSTEM,
+    TUTOR_BASE,
 )
 from app.ai.tutor.sql_agent import run_sql_agent
 from app.ai.tutor.tools import tutor_action_tools
@@ -56,6 +58,7 @@ from app.ai.tutor.tools.agent import (
     route_after_approval,
     route_after_inspect,
 )
+from app.ai.tutor.ui_gate import wants_ui
 from app.core.config import settings
 from app.core.logger import logger
 
@@ -160,6 +163,17 @@ def _heuristic_route(question: str) -> str | None:
     )
     if any(cue in text for cue in action_cues):
         return "action"
+    quiz_cues = (
+        "quiz me",
+        "quiz on",
+        "test me",
+        "give me a quiz",
+        "a quiz on",
+        "practice question",
+        "practise question",
+    )
+    if settings.ai_tutor_a2ui_enabled and any(cue in text for cue in quiz_cues):
+        return "action"
     sql_cues = (
         "what subjects",
         "which subjects",
@@ -179,6 +193,10 @@ def _heuristic_route(question: str) -> str | None:
 def _llm_intent_route(question: str) -> str:
     grader = get_grader_model()
     prompt = INTENT_PROMPT.format(question=question)
+    if settings.ai_tutor_a2ui_enabled:
+        prompt = prompt.replace(
+            "\n\nMessage:", "\n" + INTENT_QUIZ_LINE + "\nMessage:", 1
+        )
     try:
         result = grader.with_structured_output(IntentRoute).invoke(
             [{"role": "user", "content": prompt}]
@@ -553,7 +571,13 @@ async def generate_answer_node(state: TutorState) -> dict[str, Any]:
     history = dialogue_without_tool_calls(state["messages"])
     if summary and len(history) > keep:
         history = history[-keep:]
-    system_bits = [TUTOR_SYSTEM]
+    system_bits = [TUTOR_BASE]
+    if settings.ai_tutor_a2ui_enabled and wants_ui(
+        _latest_user_text(state["messages"])
+    ):
+        # Only taught the cards when the question asks for one; otherwise plain
+        # text is faster and cheaper.
+        system_bits.append(a2ui_prompt())
     if summary:
         system_bits.append(f"Thread summary:\n{summary}")
     if memory:

@@ -20,10 +20,11 @@ from app.ai.core.action import (
 )
 from app.ai.core.guardrails import apply_output_guard, guard_output
 from app.ai.core.llm import get_chat_model
-from app.ai.tutor.prompts import ACTION_SYSTEM
+from app.ai.tutor.prompts import ACTION_A2UI_ADDENDUM, ACTION_SYSTEM
 from app.ai.tutor.tools import tutor_action_tools
 from app.ai.tutor.tools.context import get_tool_context
 from app.ai.tutor.tools.study_plan import execute_study_plan_action
+from app.core.config import settings
 from app.core.errors import ApiError
 
 # Re-export for graph wiring and tests.
@@ -47,7 +48,10 @@ def action_agent_node(state: dict[str, Any]) -> dict[str, Any]:
     tools = tutor_action_tools()
     model = get_chat_model().bind_tools(tools)
     history = action_history(state.get("messages") or [])
-    response = model.invoke([SystemMessage(content=ACTION_SYSTEM), *history])
+    system = ACTION_SYSTEM
+    if settings.ai_tutor_a2ui_enabled:
+        system += ACTION_A2UI_ADDENDUM
+    response = model.invoke([SystemMessage(content=system), *history])
     return {"messages": [response]}
 
 
@@ -75,10 +79,8 @@ async def action_outcome_node(state: dict[str, Any]) -> dict[str, Any]:
     text: str | None = None
     if isinstance(result, dict):
         if result.get("ok"):
+            # No raw ids in the reply: the card links to the plan instead.
             text = str(result.get("message") or "Done.")
-            plan_id = result.get("planId")
-            if plan_id:
-                text = f"{text} Plan id: {plan_id}."
         else:
             text = str(result.get("error") or "I couldn't complete that.")
     elif decision.get("approved") is False:

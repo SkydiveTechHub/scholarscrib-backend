@@ -916,7 +916,7 @@ class TutorMessageOut(ApiOut):
     role: str
     content: str
     groundedOn: list = Field(default_factory=list)
-    ui: list = Field(default_factory=list)
+    a2ui: list = Field(default_factory=list)
     tools: list = Field(default_factory=list)
     createdAt: str | None = None
 

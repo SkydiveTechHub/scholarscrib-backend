@@ -29,7 +29,7 @@ class ToolSurfaces:
         """What to store on the finished message (None when there is nothing)."""
         return self.messages or None
 
-    async def observe(self, event: dict, emit: Emit) -> None:
+    async def observe(self, event: Any, emit: Emit) -> None:
         """Call for every graph event; acts only on a finished tool."""
         if not self.enabled or event.get("event") != "on_tool_end":
             return

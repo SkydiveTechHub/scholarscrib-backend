@@ -33,7 +33,10 @@ from app.ai.center_astra.runs import (
     should_clear_stored_run,
     visible_active_run,
 )
+from app.ai.center_astra.surfaces import center_surface_for_tool
 from app.ai.core.checkpointer import get_checkpointer
+from app.ai.core.genui.components import proposal_outcome, proposal_surface
+from app.ai.core.genui.stream import ToolSurfaces
 from app.ai.core.guardrails import (
     apply_output_guard,
     canned_reply,
@@ -51,6 +54,7 @@ from app.ai.core.stream_control import (
 )
 from app.ai.core.stream_events import (
     ToolTracker,
+    a2ui_from_events,
     interpret_graph_event,
     is_stale_run,
     partial_from_events,
@@ -61,6 +65,7 @@ from app.api.schemas import (
     CenterAstraResumeIn,
     CenterAstraThreadCreateIn,
 )
+from app.core.config import settings
 from app.core.errors import ApiError
 from app.core.ids import cuid
 from app.core.logger import logger
@@ -100,7 +105,7 @@ def _message_out(message: CenterChatMessage) -> dict:
         "role": message.role,
         "content": message.content,
         "groundedOn": message.grounded_on or [],
-        "ui": list(message.ui or []),
+        "a2ui": list(message.a2ui or []),
         "tools": list(message.tools or []),
         "createdAt": message.created_at.isoformat() if message.created_at else None,
     }
@@ -537,11 +542,13 @@ async def _commit_assistant(
     content: str,
     grounded_on: list | None,
     tools: list | None = None,
+    a2ui: list | None = None,
 ) -> dict:
     out_decision = await guard_output(content, audience="admin")
     if out_decision.action != "pass":
         content = apply_output_guard(content, out_decision, audience="admin")
         grounded_on = []
+        a2ui = None
     assistant = CenterChatMessage(
         id=cuid(),
         thread_id=thread.id,
@@ -549,6 +556,7 @@ async def _commit_assistant(
         content=content,
         grounded_on=grounded_on or [],
         tools=list(tools) if tools else None,
+        a2ui=list(a2ui) if a2ui else None,
     )
     await center_chat_messages_repository.add(session, assistant, flush=True)
     thread.updated_at = utcnow()
@@ -562,14 +570,15 @@ async def _materialise_stale_run(
     if not should_clear_stored_run(thread):
         return False
     frames = thread.run_events if isinstance(thread.run_events, list) else []
-    content, ui, tools = partial_from_events(frames)
+    content, tools = partial_from_events(frames)
+    surface = a2ui_from_events(frames)
     messages = await center_chat_messages_repository.for_thread(session, thread.id)
     last_user = -1
     for index, message in enumerate(messages):
         if message.role == "user":
             last_user = index
     already = any(message.role == "assistant" for message in messages[last_user + 1 :])
-    if not already and (content or ui):
+    if not already and (content or surface):
         await center_chat_messages_repository.add(
             session,
             CenterChatMessage(
@@ -578,8 +587,8 @@ async def _materialise_stale_run(
                 role="assistant",
                 content=content,
                 grounded_on=[],
-                ui=ui or None,
                 tools=tools or None,
+                a2ui=surface or None,
             ),
             flush=True,
         )
@@ -652,6 +661,9 @@ async def _produce_run(
     content: str,
 ) -> None:
     tools = ToolTracker()
+    surfaces = ToolSurfaces(
+        settings.ai_center_astra_a2ui_enabled, center_surface_for_tool
+    )
     heartbeat: asyncio.Task | None = None
     log: CenterAstraRunLog | None = None
     thread: CenterChatThread | None = None
@@ -743,6 +755,7 @@ async def _produce_run(
                         break
                     for kind, data in interpret_graph_event(event, tools):
                         await emit(kind, data, force=True)
+                    await surfaces.observe(event, emit)
                     graph_kind = event.get("event")
                     name = event.get("name")
                     node = (event.get("metadata") or {}).get("langgraph_node")
@@ -778,6 +791,7 @@ async def _produce_run(
                         content=full,
                         grounded_on=[],
                         tools=_tool_snapshot(tools),
+                        a2ui=surfaces.saved(),
                     )
                     await emit("assistantMessage", message, force=True)
                 await emit(
@@ -798,6 +812,8 @@ async def _produce_run(
                 await emit_closes("done")
                 proposal = _proposal_payload(pending, _checkpoint_id(snapshot))
                 run.status = "paused"
+                # The approval card is a surface while cards are on for this Astra.
+                card = proposal_surface(proposal) if surfaces.enabled else []
                 assistant = CenterChatMessage(
                     id=cuid(),
                     thread_id=thread.id,
@@ -805,6 +821,7 @@ async def _produce_run(
                     content=str(proposal["summary"]),
                     grounded_on=[proposal],
                     tools=_tool_snapshot(tools) or None,
+                    a2ui=[*surfaces.messages, *card] or None,
                 )
                 await center_chat_messages_repository.add(
                     session, assistant, flush=True
@@ -812,6 +829,8 @@ async def _produce_run(
                 thread.updated_at = utcnow()
                 await session.commit()
                 await emit("actionProposal", proposal, force=True)
+                if card:
+                    await emit("a2ui", {"messages": card}, force=True)
                 message = _message_out(assistant)
                 message["paused"] = True
                 message["pendingAction"] = proposal
@@ -838,6 +857,7 @@ async def _produce_run(
                 content=full or "I couldn't put that into a reply.",
                 grounded_on=[],
                 tools=_tool_snapshot(tools),
+                a2ui=surfaces.saved(),
             )
             await emit("assistantMessage", message, force=True)
             await emit(
@@ -862,6 +882,7 @@ async def _produce_run(
                         content="".join(final_text_parts).strip(),
                         grounded_on=[],
                         tools=_tool_snapshot(tools),
+                        a2ui=surfaces.saved(),
                     )
             with contextlib.suppress(Exception):
                 await emit_closes("failed")
@@ -1025,7 +1046,7 @@ def _outcome_text(result: dict) -> str:
 
 async def _resume_graph(
     session: AsyncSession, thread: CenterChatThread, body: CenterAstraResumeIn
-) -> tuple[dict, dict | None, dict | None]:
+) -> tuple[dict | None, dict | None, dict | None]:
     graph = get_center_astra_graph(checkpointer=get_checkpointer())
     config = _graph_config(thread)
     snapshot = await graph.aget_state(config)
@@ -1049,21 +1070,40 @@ async def _resume_graph(
     action_id = str(pending.get("actionId") or body.actionId or "")
     settled = await _settle_proposal_message(session, thread.id, action_id, status)
     await _finish_paused_run(thread)
-    assistant = CenterChatMessage(
-        id=cuid(),
-        thread_id=thread.id,
-        role="assistant",
-        content=text_value,
-        grounded_on=[],
-    )
-    await center_chat_messages_repository.add(session, assistant, flush=True)
-    thread.updated_at = utcnow()
-    await session.flush()
     action_result = result.get("action_result")
     if not isinstance(action_result, dict):
         action_result = None
+    # When the approval card is a surface, update it in place with the outcome
+    # (done, dismissed or failed) instead of adding a message below it.
+    update = (
+        proposal_outcome(
+            list(settled.a2ui or []),
+            approved=body.approved,
+            result=action_result,
+            tool=str(pending.get("tool") or ""),
+        )
+        if settled is not None
+        else []
+    )
+    assistant_out: dict | None = None
+    if settled is not None and update:
+        settled.a2ui = [*(settled.a2ui or []), *update]
+        # Keep the outcome in the history the model sees on the next turn.
+        settled.content = f"{settled.content}\n\n{text_value}".strip()
+    else:
+        assistant = CenterChatMessage(
+            id=cuid(),
+            thread_id=thread.id,
+            role="assistant",
+            content=text_value,
+            grounded_on=[],
+        )
+        await center_chat_messages_repository.add(session, assistant, flush=True)
+        assistant_out = _message_out(assistant)
+    thread.updated_at = utcnow()
+    await session.flush()
     return (
-        _message_out(assistant),
+        assistant_out,
         action_result,
         _message_out(settled) if settled is not None else None,
     )
@@ -1111,7 +1151,8 @@ async def stream_resume_center_astra_action(
         }
         if proposal_message is not None:
             yield {"event": "proposalSettled", "data": proposal_message}
-        yield {"event": "assistantMessage", "data": message}
+        if message is not None:
+            yield {"event": "assistantMessage", "data": message}
         yield {
             "event": "done",
             "data": {

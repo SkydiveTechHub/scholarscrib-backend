@@ -659,6 +659,15 @@ class TutorActionResumeIn(BaseModel):
     stream: bool = False
 
 
+class TutorUiEventIn(BaseModel):
+    """A student action inside a chat surface. The server decides what it means."""
+
+    event: Literal["quiz_answer"]
+    quizId: str = Field(min_length=1, max_length=64)
+    questionIndex: int = Field(ge=0, le=20)
+    choiceIndex: int = Field(ge=0, le=10)
+
+
 class TutorFeedbackIn(BaseModel):
     rating: Literal["up", "down"]
     comment: str | None = Field(default=None, max_length=1000)

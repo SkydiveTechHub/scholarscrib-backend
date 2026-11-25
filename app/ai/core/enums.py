@@ -48,7 +48,7 @@ class StreamEvent(StrEnum):
     STATUS = "status"
     TOOL = "tool"
     TOKEN = "token"
-    UI = "ui"
+    A2UI = "a2ui"
     USER_MESSAGE = "userMessage"
     ASSISTANT_MESSAGE = "assistantMessage"
     ACTION_PROPOSAL = "actionProposal"

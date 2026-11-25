@@ -28,6 +28,7 @@ from app.ai.core.action import (
     route_after_approval,
     route_after_inspect,
 )
+from app.ai.core.genui.guidance import TOOL_CARDS_GUIDANCE
 from app.ai.core.guardrails import (
     apply_output_guard,
     guard_output,
@@ -35,6 +36,7 @@ from app.ai.core.guardrails import (
 )
 from app.ai.core.llm import get_chat_model, get_grader_model
 from app.ai.core.message_text import visible_assistant_text
+from app.core.config import settings
 from app.core.logger import logger
 
 RECURSION_LIMIT = 40
@@ -231,6 +233,13 @@ async def chitchat_node(state: CenterAstraState) -> dict[str, Any]:
     return {"messages": [response]}
 
 
+def _action_prompt(domains: str) -> str:
+    text = ACTION_SYSTEM.format(domains=domains)
+    if settings.ai_center_astra_a2ui_enabled:
+        text += TOOL_CARDS_GUIDANCE
+    return text
+
+
 def action_agent_node(state: CenterAstraState) -> dict[str, Any]:
     ensure_center_astra_tools()
     ctx = get_center_astra_context()
@@ -244,9 +253,7 @@ def action_agent_node(state: CenterAstraState) -> dict[str, Any]:
     domains = ", ".join(state.get("domains") or [])
     model = get_chat_model().bind_tools(bound)
     history = action_history(state.get("messages") or [])
-    response = model.invoke(
-        [SystemMessage(content=ACTION_SYSTEM.format(domains=domains)), *history]
-    )
+    response = model.invoke([SystemMessage(content=_action_prompt(domains)), *history])
     return {"messages": [response]}
 
 

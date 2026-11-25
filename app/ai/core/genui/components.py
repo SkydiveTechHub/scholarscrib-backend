@@ -6,6 +6,7 @@ the catalog's limits here so a long cell shortens instead of dropping the card.
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from typing import Any
 
 from app.ai.core.genui.build import build_surface, update_surface
@@ -55,7 +56,7 @@ def data_table(
 
 def bar_chart(
     component_id: str,
-    items: list[tuple[str, float, str | None]],
+    items: Sequence[tuple[Any, Any, str | None]],
     *,
     title: str | None = None,
 ) -> dict[str, Any] | None:
