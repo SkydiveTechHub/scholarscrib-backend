@@ -228,7 +228,7 @@ async def test_token_deduct_refuses_at_zero(monkeypatch):
 def test_token_pack_catalog_is_reasonable():
     packs = list_token_packs()
     assert len(packs) >= 2
-    assert token_pack_by_code("astra_pack_100") is not None
+    assert token_pack_by_code("astra_pack_30") is not None
     assert all(int(p["tokens"]) > 0 for p in CENTER_TOKEN_PACKS)
     assert all(int(p["amount_kobo"]) > 0 for p in CENTER_TOKEN_PACKS)
 

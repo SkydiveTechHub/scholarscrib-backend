@@ -1044,6 +1044,29 @@ def _outcome_text(result: dict) -> str:
     return ""
 
 
+async def validate_resume(
+    session: AsyncSession,
+    tutor_id: str,
+    center_id: str,
+    thread_id: str,
+    body: CenterAstraResumeIn,
+) -> None:
+    """Reject a bad resume with a normal HTTP error, before any SSE bytes go out.
+
+    Once a streaming response has started, an error cannot change its status; it
+    would only cut the stream. These are the checks ``_resume_graph`` makes
+    first, so a request that passes here fails there only for a real graph error.
+    """
+    thread = await _owned_thread(session, center_id, tutor_id, thread_id)
+    graph = get_center_astra_graph(checkpointer=get_checkpointer())
+    pending = _interrupt_value(await graph.aget_state(_graph_config(thread)))
+    if pending is None:
+        raise ApiError(409, "No action waiting for approval")
+    if body.actionId and pending.get("actionId") != body.actionId:
+        raise ApiError(409, "That action is no longer pending")
+    resume_command(pending, body.approved, body.args)
+
+
 async def _resume_graph(
     session: AsyncSession, thread: CenterChatThread, body: CenterAstraResumeIn
 ) -> tuple[dict | None, dict | None, dict | None]:

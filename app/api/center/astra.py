@@ -18,6 +18,7 @@ from app.ai.center_astra.service import (
     start_message_run,
     stop_center_astra_stream,
     stream_resume_center_astra_action,
+    validate_resume,
 )
 from app.ai.core.sse import sse_response
 from app.api.deps import TutorPrincipal, require_tutor
@@ -186,6 +187,7 @@ async def resume_action(
     tutor: Annotated[TutorPrincipal, Depends(require_tutor)],
 ):
     if body.stream:
+        await validate_resume(session, tutor.id, center_id, thread_id, body)
         return await sse_response(
             stream_resume_center_astra_action(tutor.id, center_id, thread_id, body)
         )

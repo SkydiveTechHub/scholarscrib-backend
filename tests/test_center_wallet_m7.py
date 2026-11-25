@@ -284,15 +284,15 @@ async def test_spend_wallet_on_tokens_uses_hook():
         patch("app.services.centers.wallet.capture"),
     ):
         result = await SpendWalletOnTokensService(
-            session, "tutor-1", "center-1", "astra_pack_100"
+            session, "tutor-1", "center-1", "astra_pack_30"
         ).process()
 
-    assert result["tokens"]["credited"] == 100
+    assert result["tokens"]["credited"] == 30
     assert result["wallet"]["balanceKobo"] == 0
     credit_hook.assert_awaited_once()
     kwargs = credit_hook.await_args
     assert kwargs.args[1] == "center-1"
-    assert kwargs.args[2] == 100
+    assert kwargs.args[2] == 30
     assert kwargs.kwargs["wallet_entry_id"] == "led-spend"
 
 

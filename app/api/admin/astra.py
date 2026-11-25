@@ -18,6 +18,7 @@ from app.ai.admin.service import (
     start_message_run,
     stop_admin_astra_stream,
     stream_resume_admin_astra_action,
+    validate_resume,
 )
 from app.ai.core.sse import sse_response
 from app.api.deps import require_admin
@@ -153,6 +154,7 @@ async def resume_action(
     admin: Annotated[Admin, Depends(require_admin)],
 ):
     if body.stream:
+        await validate_resume(session, admin.id, thread_id, body)
         return await sse_response(
             stream_resume_admin_astra_action(admin.id, thread_id, body)
         )

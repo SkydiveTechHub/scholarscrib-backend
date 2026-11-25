@@ -37,6 +37,10 @@ from app.database.repositories.chat import ChatThreadRepository
 # ---------------------------------------------------------------------------
 
 
+async def _no_quota(*_args, **_kwargs) -> None:
+    """The daily quota is not what these tests are about."""
+
+
 def _make_thread(**overrides) -> SimpleNamespace:
     """Lightweight stand-in for ChatThread. SimpleNamespace avoids the SQLAlchemy
     ORM instrumentation that makes __new__ unusable outside a session."""
@@ -161,7 +165,7 @@ def _patch_prepare_deps(monkeypatch, *, existing_thread=None, question=None):
     import app.ai.tutor.service as svc
 
     monkeypatch.setattr(svc, "require_rag", lambda: None)
-    monkeypatch.setattr(svc, "enforce_daily_message_limit", lambda _uid: None)
+    monkeypatch.setattr(svc, "enforce_tutor_quota", _no_quota)
 
     # _validate_refs on CreateTutorThreadService — patch to a no-op that
     # returns the supplied question object
@@ -208,7 +212,7 @@ async def test_prepare_skips_lookup_when_no_question_id(monkeypatch):
     import app.ai.tutor.service as svc
 
     monkeypatch.setattr(svc, "require_rag", lambda: None)
-    monkeypatch.setattr(svc, "enforce_daily_message_limit", lambda _uid: None)
+    monkeypatch.setattr(svc, "enforce_tutor_quota", _no_quota)
 
     async def fake_validate_refs(self):
         return None
@@ -233,7 +237,7 @@ async def test_prepare_raises_when_first_message_missing(monkeypatch):
     import app.ai.tutor.service as svc
 
     monkeypatch.setattr(svc, "require_rag", lambda: None)
-    monkeypatch.setattr(svc, "enforce_daily_message_limit", lambda _uid: None)
+    monkeypatch.setattr(svc, "enforce_tutor_quota", _no_quota)
 
     session = MagicMock()
     body = _make_body(firstMessage=None)
@@ -407,7 +411,7 @@ async def test_create_service_snapshots_exam_context(monkeypatch):
         svc.CreateTutorThreadService, "_validate_refs", fake_validate_refs
     )
     monkeypatch.setattr(svc, "require_rag", lambda: None)
-    monkeypatch.setattr(svc, "enforce_daily_message_limit", lambda _uid: None)
+    monkeypatch.setattr(svc, "enforce_tutor_quota", _no_quota)
     monkeypatch.setattr(svc, "_auto_title", AsyncMock(return_value="My title"))
 
     async def fake_add(session, entity, *, flush=False):
@@ -446,7 +450,7 @@ async def test_create_service_exam_context_none_when_no_question(monkeypatch):
         svc.CreateTutorThreadService, "_validate_refs", fake_validate_refs
     )
     monkeypatch.setattr(svc, "require_rag", lambda: None)
-    monkeypatch.setattr(svc, "enforce_daily_message_limit", lambda _uid: None)
+    monkeypatch.setattr(svc, "enforce_tutor_quota", _no_quota)
 
     created_threads: list[ChatThread] = []
 

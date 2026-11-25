@@ -103,6 +103,7 @@ async def test_subscription_create_stores_codes(monkeypatch):
         next_billing_at=None,
         billing_status="active",
         plan_code="standard",
+        tier="PREMIUM",
     )
     monkeypatch.setattr(
         "app.services.billing.providers.paystack_provider.users_repository.by_id",
@@ -150,6 +151,7 @@ async def test_checkout_activated_disables_prior_subscription(monkeypatch):
         paystack_email_token="tok_old",
         next_billing_at=None,
         billing_status="active",
+        tier="PREMIUM",
     )
     row = SimpleNamespace(ends_at=datetime.now(UTC) + timedelta(days=30))
     await PaystackSubscriptionProvider().on_checkout_activated(
@@ -183,6 +185,7 @@ async def test_checkout_activated_does_not_clear_newer_subscription(monkeypatch)
         paystack_email_token="tok_new",
         next_billing_at=None,
         billing_status="active",
+        tier="PREMIUM",
     )
     row = SimpleNamespace(ends_at=datetime.now(UTC) + timedelta(days=30))
     await PaystackSubscriptionProvider().on_checkout_activated(
@@ -216,6 +219,7 @@ async def test_subscription_create_disables_differing_prior(monkeypatch):
         paystack_email_token="tok_old",
         next_billing_at=None,
         billing_status="active",
+        tier="PREMIUM",
     )
     monkeypatch.setattr(
         "app.services.billing.providers.paystack_provider.users_repository.first",
@@ -289,7 +293,9 @@ async def test_lago_provider_ignores_paystack_events():
 async def test_charge_success_pending_returns_none_for_checkout_path(monkeypatch):
     """First checkout PENDING row must fall through to ApplyChargeSuccessService."""
     session = AsyncMock()
-    pending = SimpleNamespace(status="PENDING", user_id="u1")
+    pending = SimpleNamespace(
+        status="PENDING", user_id="u1", tier="PREMIUM", amount_kobo=500_000
+    )
     monkeypatch.setattr(
         "app.database.repositories.billing.subscriptions_repository.by_reference",
         AsyncMock(return_value=pending),
