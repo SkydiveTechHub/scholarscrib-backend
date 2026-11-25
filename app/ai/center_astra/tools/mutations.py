@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from types import SimpleNamespace
 from typing import Any
 
 from pydantic import BaseModel, Field
@@ -40,6 +39,23 @@ class DraftRecommendationArgs(BaseModel):
     attachments: dict[str, Any] | None = None
 
 
+def recommendation_body(args: DraftRecommendationArgs) -> dict[str, Any]:
+    """The body ``CreateRecommendationsService`` reads: a mapping or a model.
+
+    It used to be a ``SimpleNamespace``, which the service cannot read, so
+    approving a recommendation from Astra always failed.
+    """
+    return {
+        "body": args.body,
+        "studentId": args.studentId,
+        "groupId": args.groupId,
+        "toCenter": args.toCenter,
+        "center": args.toCenter,
+        "assignmentId": args.assignmentId,
+        "attachments": args.attachments,
+    }
+
+
 class _AssignmentBody:
     """Attribute bag matching AssignmentCreateIn for CreateAssignmentService."""
 
@@ -68,17 +84,8 @@ def register_mutation_tools() -> None:
     async def draft_recommendation(
         ctx: CenterAstraContext, args: DraftRecommendationArgs
     ):
-        body = SimpleNamespace(
-            body=args.body,
-            studentId=args.studentId,
-            groupId=args.groupId,
-            toCenter=args.toCenter,
-            center=args.toCenter,
-            assignmentId=args.assignmentId,
-            attachments=args.attachments,
-        )
         return await CreateRecommendationsService(
-            ctx.session, ctx.tutor_id, ctx.center_id, body
+            ctx.session, ctx.tutor_id, ctx.center_id, recommendation_body(args)
         ).process()
 
     register_mutation(

@@ -53,7 +53,11 @@ class CenterChatMessage(Base):
     role: Mapped[str] = mapped_column(String)
     content: Mapped[str] = mapped_column(Text)
     grounded_on: Mapped[list | None] = mapped_column("groundedOn", JSONB)
+    # Deprecated and always empty. Safe to drop in a later migration.
     ui: Mapped[list | None] = mapped_column("ui", JSONB, nullable=True, default=None)
+    a2ui: Mapped[list | None] = mapped_column(
+        "a2ui", JSONB, nullable=True, default=None
+    )
     tools: Mapped[list | None] = mapped_column(
         "tools", JSONB, nullable=True, default=None
     )
