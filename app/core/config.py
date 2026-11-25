@@ -90,6 +90,11 @@ class Settings(BaseSettings):
 
     # AI tutor / RAG (provider-agnostic; switch via provider:model strings)
     ai_tutor_enabled: bool = False
+    # Astra answers with A2UI surfaces (cards, charts) beside the text.
+    ai_tutor_a2ui_enabled: bool = False
+    # The same for the admin and center (tutor-owner) Astras.
+    ai_admin_astra_a2ui_enabled: bool = False
+    ai_center_astra_a2ui_enabled: bool = False
     llm_model: str = "openai:gpt-4.1-mini"
     llm_grader_model: str | None = None
     embedding_model: str = "openai:text-embedding-3-small"
