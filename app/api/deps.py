@@ -92,7 +92,7 @@ async def optional_student(
     return StudentPrincipal(
         id=user.id,
         email=user.email,
-        tier=user.tier,
+        tier="PREMIUM" if settings.free_access else user.tier,
         device_id=device_id,
         class_level=user.class_level,
         track=user.track,

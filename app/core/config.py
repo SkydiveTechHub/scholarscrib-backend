@@ -56,6 +56,9 @@ class Settings(BaseSettings):
     billing_intro_days: int = 30
     billing_reminder_lead_days: str = "7,1"
     billing_grace_days: int = 3
+    # Open every gated feature to every student (they are treated as PREMIUM).
+    # Stored tiers are untouched; unset to restore normal gating.
+    free_access: bool = False
 
     cloudinary_cloud_name: str | None
     cloudinary_api_key: str | None

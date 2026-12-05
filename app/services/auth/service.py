@@ -64,7 +64,7 @@ def profile_dict(user: User) -> dict:
         "firstName": user.first_name,
         "lastName": user.last_name,
         "image": user.image,
-        "tier": user.tier,
+        "tier": "PREMIUM" if settings.free_access else user.tier,
     }
 
 
@@ -646,7 +646,7 @@ class GetSettingsProfileService:
             "classLevel": user.class_level,
             "track": user.track,
             "image": user.image,
-            "tier": tier,
+            "tier": "PREMIUM" if settings.free_access else tier,
             "tierExpiresAt": expires.isoformat() if expires else None,
             "billingStatus": user.billing_status,
             "nextBillingAt": (
