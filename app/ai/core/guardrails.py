@@ -6,6 +6,7 @@ routing to pass / block / support. Fail-open when Jev is unavailable.
 
 from __future__ import annotations
 
+import asyncio
 import json
 from dataclasses import dataclass, field
 from typing import Any, Literal, cast
@@ -398,7 +399,18 @@ async def run_guarded_tools(
             ]
             return {"messages": blocked, "decision_meta": decision.as_meta()}
 
-    result = await ToolNode(tools, handle_tool_errors=True).ainvoke(state)
+    # ToolNode runs a turn's tool calls concurrently, but they share one
+    # AsyncSession. Serialize them: concurrent use can close another call's
+    # transaction (e.g. a nested savepoint) mid-query.
+    tool_lock = asyncio.Lock()
+
+    async def _one_tool_at_a_time(request, execute):
+        async with tool_lock:
+            return await execute(request)
+
+    result = await ToolNode(
+        tools, handle_tool_errors=True, awrap_tool_call=_one_tool_at_a_time
+    ).ainvoke(state)
     out_messages = list(result.get("messages") or [])
     cleaned: list[Any] = []
     meta: dict[str, Any] | None = None
