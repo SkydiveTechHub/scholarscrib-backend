@@ -31,7 +31,12 @@ from app.database.repositories.centers import (
     memberships_repository,
 )
 from app.database.repositories.identity import users_repository
-from app.services.assessments.service import _paper_questions, _payload, reap_stale
+from app.services.assessments.service import (
+    GetMockOptionsService,
+    _paper_questions,
+    _payload,
+    reap_stale,
+)
 from app.services.centers.notify import (
     notify_assignment_closed,
     notify_new_assignment,
@@ -377,6 +382,34 @@ class CreateAssignmentService(_OwnedCenterMixin):
         )
         assignment.assessment_id = assessment.id
         await self.session.flush()
+
+
+class GetMockScopeOptionsService(_OwnedCenterMixin):
+    """Question counts per subject, class level and term for the mock-exam scope
+    picker. Same numbers the student mock exam shows, but not limited to a
+    student's track: a center can set an assignment for any subject.
+
+    Without an exam type the counts span every board (the "Random" choice).
+    """
+
+    def __init__(
+        self,
+        session: AsyncSession,
+        tutor_id: str,
+        center_id: str,
+        exam_type: str | None,
+    ) -> None:
+        self.session = session
+        self.tutor_id = tutor_id
+        self.center_id = center_id
+        self.exam_type = exam_type
+
+    async def process(self) -> dict[str, Any]:
+        await self._owned_center()
+        exam_type = (self.exam_type or "").strip().upper() or None
+        if exam_type and exam_type not in {"WAEC", "JAMB", "NECO"}:
+            raise ApiError(400, "examType must be WAEC, JAMB, or NECO")
+        return await GetMockOptionsService(self.session, exam_type).process()
 
 
 class ListAssignmentsService(_OwnedCenterMixin):
