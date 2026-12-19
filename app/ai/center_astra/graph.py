@@ -19,20 +19,22 @@ from app.ai.center_astra.prompts import (
     DOMAIN_PROMPT,
 )
 from app.ai.center_astra.tools import ensure_center_astra_tools, tools_for
-from app.ai.center_astra.tools.registry import DOMAINS
+from app.ai.center_astra.tools.registry import DOMAINS, capability_catalog
 from app.ai.core.action import (
     action_history,
     await_action_approval,
+    capabilities_prompt,
     inspect_action_tools,
+    load_tools,
     route_after_action_agent,
     route_after_approval,
     route_after_inspect,
+    run_tools_with_loading,
 )
 from app.ai.core.genui.guidance import TOOL_CARDS_GUIDANCE
 from app.ai.core.guardrails import (
     apply_output_guard,
     guard_output,
-    run_guarded_tools,
 )
 from app.ai.core.llm import get_chat_model, get_grader_model
 from app.ai.core.message_text import visible_assistant_text
@@ -233,8 +235,10 @@ async def chitchat_node(state: CenterAstraState) -> dict[str, Any]:
     return {"messages": [response]}
 
 
-def _action_prompt(domains: str) -> str:
+def _action_prompt(domains: str, *, is_owner: bool = False) -> str:
     text = ACTION_SYSTEM.format(domains=domains)
+    names = [item.strip() for item in domains.split(",") if item.strip()]
+    text += capabilities_prompt(capability_catalog(is_owner=is_owner), names)
     if settings.ai_center_astra_a2ui_enabled:
         text += TOOL_CARDS_GUIDANCE
     return text
@@ -251,19 +255,22 @@ def action_agent_node(state: CenterAstraState) -> dict[str, Any]:
             ]
         }
     domains = ", ".join(state.get("domains") or [])
-    model = get_chat_model().bind_tools(bound)
+    model = get_chat_model().bind_tools([*bound, load_tools])
     history = action_history(state.get("messages") or [])
-    response = model.invoke([SystemMessage(content=_action_prompt(domains)), *history])
+    prompt = _action_prompt(domains, is_owner=ctx.is_owner)
+    response = model.invoke([SystemMessage(content=prompt), *history])
     return {"messages": [response]}
 
 
 async def action_tools_node(state: CenterAstraState) -> dict[str, Any]:
     ensure_center_astra_tools()
     ctx = get_center_astra_context()
-    bound = tools_for(list(state.get("domains") or []), is_owner=ctx.is_owner)
-    if not bound:
-        return {}
-    return await run_guarded_tools(cast(dict[str, Any], state), bound, audience="admin")
+    return await run_tools_with_loading(
+        cast(dict[str, Any], state),
+        catalog=capability_catalog(is_owner=ctx.is_owner),
+        tools_for=lambda domains: tools_for(domains, is_owner=ctx.is_owner),
+        audience="admin",
+    )
 
 
 async def execute_action_node(state: CenterAstraState) -> dict[str, Any]:

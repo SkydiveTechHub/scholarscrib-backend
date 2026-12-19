@@ -17,6 +17,7 @@ from app.ai.core.action import (
     route_after_action_agent,
     route_after_approval,
     route_after_inspect,
+    tool_list_prompt,
 )
 from app.ai.core.guardrails import apply_output_guard, guard_output
 from app.ai.core.llm import get_chat_model
@@ -48,7 +49,7 @@ def action_agent_node(state: dict[str, Any]) -> dict[str, Any]:
     tools = tutor_action_tools()
     model = get_chat_model().bind_tools(tools)
     history = action_history(state.get("messages") or [])
-    system = ACTION_SYSTEM
+    system = ACTION_SYSTEM + tool_list_prompt([str(t.name) for t in tools])
     if settings.ai_tutor_a2ui_enabled:
         system += ACTION_A2UI_ADDENDUM
     response = model.invoke([SystemMessage(content=system), *history])

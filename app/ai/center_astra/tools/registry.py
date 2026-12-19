@@ -51,6 +51,16 @@ def center_astra_tool_names() -> set[str]:
     return set(_SPECS)
 
 
+def capability_catalog(*, is_owner: bool) -> dict[str, list[str]]:
+    """Every tool the caller may use, grouped by domain, in registry order."""
+    catalog: dict[str, list[str]] = {}
+    for spec in _SPECS.values():
+        if spec.owner_only and not is_owner:
+            continue
+        catalog.setdefault(spec.domain, []).append(spec.name)
+    return {domain: catalog[domain] for domain in DOMAINS if domain in catalog}
+
+
 def tools_for(domains: list[str], *, is_owner: bool) -> list[BaseTool]:
     chosen = {domain for domain in domains if domain in DOMAINS} or {"results"}
     tools: list[BaseTool] = []
