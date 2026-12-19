@@ -36,13 +36,13 @@ def _export_provider_keys() -> None:
 @lru_cache(maxsize=8)
 def get_chat_model(model: str | None = None) -> BaseChatModel:
     _export_provider_keys()
-    return init_chat_model(model or settings.llm_model, temperature=0.2)
+    return init_chat_model(model or settings.llm_model)
 
 
 @lru_cache(maxsize=8)
 def get_grader_model(model: str | None = None) -> BaseChatModel:
     _export_provider_keys()
-    return init_chat_model(model or settings.effective_grader_model, temperature=0)
+    return init_chat_model(model or settings.effective_grader_model)
 
 
 @lru_cache(maxsize=4)
