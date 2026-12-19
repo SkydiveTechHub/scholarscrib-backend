@@ -63,6 +63,42 @@ def _repair_tool_pairs(window: list) -> list:
     return repaired
 
 
+_THINKING_BLOCKS = {"thinking", "redacted_thinking"}
+
+
+def _strip_thinking(message: AIMessage) -> AIMessage:
+    content = message.content
+    if not isinstance(content, list):
+        return message
+    kept = [
+        block
+        for block in content
+        if not (isinstance(block, dict) and block.get("type") in _THINKING_BLOCKS)
+    ]
+    if len(kept) == len(content):
+        return message
+    return message.model_copy(update={"content": kept})
+
+
+def _drop_stale_thinking(window: list) -> list:
+    """Remove thinking blocks from turns before the latest human message.
+
+    Anthropic binds a thinking signature to the system prompt, tools and prior
+    messages of the request that produced it. Earlier turns were generated with
+    a different prompt / tool set (domains change per turn, chitchat vs action),
+    so replaying their blocks fails with a 400. Dropping them is allowed. The
+    current turn's tool loop keeps its blocks because its prefix is unchanged.
+    """
+    last_human = max(
+        (i for i, m in enumerate(window) if isinstance(m, HumanMessage)),
+        default=-1,
+    )
+    return [
+        _strip_thinking(m) if i < last_human and isinstance(m, AIMessage) else m
+        for i, m in enumerate(window)
+    ]
+
+
 def action_history(messages: list, *, limit: int = _ACTION_HISTORY_LIMIT) -> list:
     """Trim like LangGraph's ``trim_messages`` example, then drop broken pairs.
 
@@ -88,7 +124,7 @@ def action_history(messages: list, *, limit: int = _ACTION_HISTORY_LIMIT) -> lis
     )
     repaired = _repair_tool_pairs(list(trimmed))
     if repaired:
-        return repaired
+        return _drop_stale_thinking(repaired)
     return [message for message in typed if isinstance(message, HumanMessage)][-1:]
 
 
