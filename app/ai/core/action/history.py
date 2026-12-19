@@ -80,23 +80,17 @@ def _strip_thinking(message: AIMessage) -> AIMessage:
     return message.model_copy(update={"content": kept})
 
 
-def _drop_stale_thinking(window: list) -> list:
-    """Remove thinking blocks from turns before the latest human message.
+def _drop_thinking(window: list) -> list:
+    """Remove thinking blocks from every replayed assistant message.
 
-    Anthropic binds a thinking signature to the system prompt, tools and prior
-    messages of the request that produced it. Earlier turns were generated with
-    a different prompt / tool set (domains change per turn, chitchat vs action),
-    so replaying their blocks fails with a 400. Dropping them is allowed. The
-    current turn's tool loop keeps its blocks because its prefix is unchanged.
+    Anthropic binds a thinking signature to everything that preceded the block:
+    the system prompt, the tools and all earlier messages. Replaying history
+    changes that prefix (the window is trimmed, the prompt differs per turn,
+    ``load_tools`` widens the tool set mid-turn), so the signature is rejected
+    with a 400. Omitting thinking blocks from input is allowed, and nothing here
+    enables extended thinking explicitly, so the model simply thinks afresh.
     """
-    last_human = max(
-        (i for i, m in enumerate(window) if isinstance(m, HumanMessage)),
-        default=-1,
-    )
-    return [
-        _strip_thinking(m) if i < last_human and isinstance(m, AIMessage) else m
-        for i, m in enumerate(window)
-    ]
+    return [_strip_thinking(m) if isinstance(m, AIMessage) else m for m in window]
 
 
 def action_history(messages: list, *, limit: int = _ACTION_HISTORY_LIMIT) -> list:
@@ -124,7 +118,7 @@ def action_history(messages: list, *, limit: int = _ACTION_HISTORY_LIMIT) -> lis
     )
     repaired = _repair_tool_pairs(list(trimmed))
     if repaired:
-        return _drop_stale_thinking(repaired)
+        return _drop_thinking(repaired)
     return [message for message in typed if isinstance(message, HumanMessage)][-1:]
 
 
