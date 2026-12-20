@@ -51,6 +51,18 @@ def get_embeddings(model: str | None = None) -> Embeddings:
     return init_embeddings(model or settings.embedding_model)
 
 
+def structured_output(model: BaseChatModel, schema: type):
+    """``with_structured_output`` via native JSON schema where the provider has it.
+
+    Forced tool calling, the default, is rejected or warned about on Anthropic
+    models with thinking on. Providers without ``json_schema`` fall back.
+    """
+    try:
+        return model.with_structured_output(schema, method="json_schema")
+    except (TypeError, ValueError, NotImplementedError):
+        return model.with_structured_output(schema)
+
+
 def clear_model_caches() -> None:
     get_chat_model.cache_clear()
     get_grader_model.cache_clear()

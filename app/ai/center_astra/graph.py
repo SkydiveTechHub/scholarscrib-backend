@@ -36,7 +36,7 @@ from app.ai.core.guardrails import (
     apply_output_guard,
     guard_output,
 )
-from app.ai.core.llm import get_chat_model, get_grader_model
+from app.ai.core.llm import get_chat_model, get_grader_model, structured_output
 from app.ai.core.message_text import visible_assistant_text
 from app.core.config import settings
 from app.core.logger import logger
@@ -107,7 +107,7 @@ class RouteDecision(BaseModel):
 
 
 class DomainDecision(BaseModel):
-    domains: list[str] = Field(min_length=1, max_length=2)
+    domains: list[str] = Field(description="One or two area names.")
 
 
 def _normalise(text: str) -> str:
@@ -151,10 +151,8 @@ def _known_domains(names: list[str]) -> list[str]:
 def _llm_route(question: str) -> str:
     try:
         prompt = CLASSIFY_PROMPT.format(question=question)
-        result = (
-            get_grader_model()
-            .with_structured_output(RouteDecision)
-            .invoke([{"role": "user", "content": prompt}])
+        result = structured_output(get_grader_model(), RouteDecision).invoke(
+            [{"role": "user", "content": prompt}]
         )
         if isinstance(result, RouteDecision):
             route = result.route
@@ -169,10 +167,8 @@ def _llm_route(question: str) -> str:
 def _llm_domains(question: str) -> list[str]:
     prompt = DOMAIN_PROMPT.format(domains=", ".join(DOMAINS), question=question)
     try:
-        result = (
-            get_grader_model()
-            .with_structured_output(DomainDecision)
-            .invoke([{"role": "user", "content": prompt}])
+        result = structured_output(get_grader_model(), DomainDecision).invoke(
+            [{"role": "user", "content": prompt}]
         )
         if isinstance(result, DomainDecision):
             raw = result.domains

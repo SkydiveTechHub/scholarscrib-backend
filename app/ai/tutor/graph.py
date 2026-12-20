@@ -26,7 +26,7 @@ from app.ai.core.guardrails import (
     guard_output,
     run_guarded_tools,
 )
-from app.ai.core.llm import get_chat_model, get_grader_model
+from app.ai.core.llm import get_chat_model, get_grader_model, structured_output
 from app.ai.core.memory import get_memory_store, memory_namespace
 from app.ai.core.message_text import (
     dialogue_without_tool_calls,
@@ -198,7 +198,7 @@ def _llm_intent_route(question: str) -> str:
             "\n\nMessage:", "\n" + INTENT_QUIZ_LINE + "\nMessage:", 1
         )
     try:
-        result = grader.with_structured_output(IntentRoute).invoke(
+        result = structured_output(grader, IntentRoute).invoke(
             [{"role": "user", "content": prompt}]
         )
         route = (
@@ -217,7 +217,7 @@ def _llm_grade_document(question: str, doc: Document) -> bool:
     grader = get_grader_model()
     prompt = GRADE_PROMPT.format(question=question, context=doc.page_content[:4000])
     try:
-        result = grader.with_structured_output(GradeDocuments).invoke(
+        result = structured_output(grader, GradeDocuments).invoke(
             [{"role": "user", "content": prompt}]
         )
         score = (
