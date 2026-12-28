@@ -1,0 +1,399 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://scholarscrib.com/a2ui/astra/v1/catalog.json",
+  "catalogId": "https://scholarscrib.com/a2ui/astra/v1/catalog.json",
+  "protocolVersion": "1.0",
+  "title": "Astra Catalog",
+  "components": {
+    "Markdown": {
+      "type": "object",
+      "description": "Formatted study text. Supports **bold**, lists and LaTeX maths between $ signs. Use for explanations; never put answers to practice questions here.",
+      "properties": {
+        "component": {
+          "const": "Markdown"
+        },
+        "text": {
+          "$ref": "common_types.json#/$defs/DynamicString"
+        }
+      },
+      "required": [
+        "component",
+        "text"
+      ]
+    },
+    "StatCard": {
+      "type": "object",
+      "description": "One headline number with a label, such as accuracy or streak.",
+      "properties": {
+        "component": {
+          "const": "StatCard"
+        },
+        "label": {
+          "$ref": "common_types.json#/$defs/DynamicString"
+        },
+        "value": {
+          "$ref": "common_types.json#/$defs/DynamicString"
+        },
+        "hint": {
+          "$ref": "common_types.json#/$defs/DynamicString"
+        }
+      },
+      "required": [
+        "component",
+        "label",
+        "value"
+      ]
+    },
+    "MasteryBars": {
+      "type": "object",
+      "description": "Horizontal bars showing mastery per topic. Each item has a label and a 0-100 percent. At most 12 items.",
+      "properties": {
+        "component": {
+          "const": "MasteryBars"
+        },
+        "title": {
+          "$ref": "common_types.json#/$defs/DynamicString"
+        },
+        "items": {
+          "type": "array",
+          "maxItems": 12,
+          "items": {
+            "type": "object",
+            "properties": {
+              "label": {
+                "type": "string",
+                "maxLength": 80
+              },
+              "percent": {
+                "type": "number",
+                "minimum": 0,
+                "maximum": 100
+              }
+            },
+            "required": [
+              "label",
+              "percent"
+            ]
+          }
+        }
+      },
+      "required": [
+        "component",
+        "items"
+      ]
+    },
+    "WorkedExample": {
+      "type": "object",
+      "description": "A problem solved step by step. At most 8 steps. Steps may use LaTeX between $ signs.",
+      "properties": {
+        "component": {
+          "const": "WorkedExample"
+        },
+        "problem": {
+          "$ref": "common_types.json#/$defs/DynamicString"
+        },
+        "steps": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 8,
+          "items": {
+            "type": "string",
+            "maxLength": 500
+          }
+        }
+      },
+      "required": [
+        "component",
+        "problem",
+        "steps"
+      ]
+    },
+    "PracticeQuestion": {
+      "type": "object",
+      "description": "One practice question for the student. Optional choices (2 to 4). NEVER include the answer, the correct choice, a mark scheme or a hint that gives it away.",
+      "properties": {
+        "component": {
+          "const": "PracticeQuestion"
+        },
+        "prompt": {
+          "$ref": "common_types.json#/$defs/DynamicString"
+        },
+        "choices": {
+          "type": "array",
+          "maxItems": 4,
+          "items": {
+            "type": "string",
+            "maxLength": 500
+          }
+        }
+      },
+      "required": [
+        "component",
+        "prompt"
+      ]
+    },
+    "SessionList": {
+      "type": "object",
+      "description": "SERVER ONLY. Upcoming study sessions built from the student's plan.",
+      "properties": {
+        "component": {
+          "const": "SessionList"
+        },
+        "title": {
+          "$ref": "common_types.json#/$defs/DynamicString"
+        },
+        "items": {
+          "type": "array",
+          "maxItems": 12,
+          "items": {
+            "type": "object",
+            "properties": {
+              "date": {
+                "type": "string",
+                "maxLength": 40
+              },
+              "title": {
+                "type": "string",
+                "maxLength": 120
+              },
+              "detail": {
+                "type": "string",
+                "maxLength": 120
+              },
+              "status": {
+                "type": "string",
+                "maxLength": 24
+              }
+            },
+            "required": [
+              "date",
+              "title"
+            ]
+          }
+        }
+      },
+      "required": [
+        "component",
+        "items"
+      ]
+    },
+    "Quiz": {
+      "type": "object",
+      "description": "SERVER ONLY. A multiple-choice quiz. Answers stay on the server and are graded there.",
+      "properties": {
+        "component": {
+          "const": "Quiz"
+        },
+        "quizId": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "title": {
+          "$ref": "common_types.json#/$defs/DynamicString"
+        },
+        "questions": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 5,
+          "items": {
+            "type": "object",
+            "properties": {
+              "prompt": {
+                "type": "string",
+                "maxLength": 1000
+              },
+              "choices": {
+                "type": "array",
+                "minItems": 2,
+                "maxItems": 4,
+                "items": {
+                  "type": "string",
+                  "maxLength": 300
+                }
+              }
+            },
+            "required": [
+              "prompt",
+              "choices"
+            ]
+          }
+        }
+      },
+      "required": [
+        "component",
+        "quizId",
+        "questions"
+      ]
+    },
+    "ActionProposal": {
+      "type": "object",
+      "description": "SERVER ONLY. A pending change the student must approve before Astra runs it. After the decision the server updates it in place with status, outcome and an optional link.",
+      "properties": {
+        "component": {
+          "const": "ActionProposal"
+        },
+        "actionId": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "summary": {
+          "$ref": "common_types.json#/$defs/DynamicString"
+        },
+        "destructive": {
+          "type": "boolean"
+        },
+        "status": {
+          "type": "string",
+          "enum": [
+            "pending",
+            "applied",
+            "dismissed",
+            "failed"
+          ]
+        },
+        "outcome": {
+          "$ref": "common_types.json#/$defs/DynamicString"
+        },
+        "linkLabel": {
+          "type": "string",
+          "maxLength": 40
+        },
+        "linkPath": {
+          "type": "string",
+          "maxLength": 120,
+          "pattern": "^/[^/]"
+        }
+      },
+      "required": [
+        "component",
+        "actionId",
+        "summary"
+      ]
+    },
+    "DataTable": {
+      "type": "object",
+      "description": "SERVER ONLY. A read-only table: column labels and rows of text cells.",
+      "properties": {
+        "component": {
+          "const": "DataTable"
+        },
+        "title": {
+          "$ref": "common_types.json#/$defs/DynamicString"
+        },
+        "columns": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 8,
+          "items": {
+            "type": "string",
+            "maxLength": 40
+          }
+        },
+        "rows": {
+          "type": "array",
+          "maxItems": 50,
+          "items": {
+            "type": "array",
+            "maxItems": 8,
+            "items": {
+              "type": "string",
+              "maxLength": 200
+            }
+          }
+        },
+        "total": {
+          "type": "integer",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "component",
+        "columns",
+        "rows"
+      ]
+    },
+    "BarChart": {
+      "type": "object",
+      "description": "SERVER ONLY. Horizontal bars for counts or amounts. Each item has a label, a non-negative value and optional display text.",
+      "properties": {
+        "component": {
+          "const": "BarChart"
+        },
+        "title": {
+          "$ref": "common_types.json#/$defs/DynamicString"
+        },
+        "items": {
+          "type": "array",
+          "maxItems": 24,
+          "items": {
+            "type": "object",
+            "properties": {
+              "label": {
+                "type": "string",
+                "maxLength": 80
+              },
+              "value": {
+                "type": "number",
+                "minimum": 0
+              },
+              "display": {
+                "type": "string",
+                "maxLength": 40
+              }
+            },
+            "required": [
+              "label",
+              "value"
+            ]
+          }
+        }
+      },
+      "required": [
+        "component",
+        "items"
+      ]
+    }
+  },
+  "$defs": {
+    "anyComponent": {
+      "oneOf": [
+        {
+          "$ref": "#/components/Markdown"
+        },
+        {
+          "$ref": "#/components/StatCard"
+        },
+        {
+          "$ref": "#/components/MasteryBars"
+        },
+        {
+          "$ref": "#/components/WorkedExample"
+        },
+        {
+          "$ref": "#/components/PracticeQuestion"
+        },
+        {
+          "$ref": "#/components/SessionList"
+        },
+        {
+          "$ref": "#/components/Quiz"
+        },
+        {
+          "$ref": "#/components/ActionProposal"
+        },
+        {
+          "$ref": "#/components/DataTable"
+        },
+        {
+          "$ref": "#/components/BarChart"
+        }
+      ],
+      "discriminator": {
+        "propertyName": "component"
+      }
+    },
+    "anyFunction": {
+      "not": {}
+    }
+  }
+}

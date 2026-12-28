@@ -19,6 +19,7 @@ class TutorToolContext:
     track: str | None
     tier: str
     first_name: str | None = None
+    thread_id: str | None = None
 
 
 _tool_context: ContextVar[TutorToolContext | None] = ContextVar(
@@ -46,7 +47,9 @@ def get_tool_context() -> TutorToolContext:
     return ctx
 
 
-async def load_tool_context(session: AsyncSession, user_id: str) -> TutorToolContext:
+async def load_tool_context(
+    session: AsyncSession, user_id: str, thread_id: str | None = None
+) -> TutorToolContext:
     user = await users_repository.by_id(session, user_id)
     if user is None:
         raise ApiError(404, "Student not found")
@@ -57,4 +60,5 @@ async def load_tool_context(session: AsyncSession, user_id: str) -> TutorToolCon
         track=user.track,
         tier=user.tier,
         first_name=user.first_name,
+        thread_id=thread_id,
     )

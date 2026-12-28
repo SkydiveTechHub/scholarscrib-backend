@@ -8,6 +8,7 @@ from fastapi.testclient import TestClient
 
 from app.api.deps import StudentPrincipal, require_student
 from app.database.db import db_session
+from app.domain import can
 from app.services.planner import service
 from main import app
 
@@ -87,8 +88,24 @@ def writes(monkeypatch):
 
 
 @pytest.fixture
-def client():
+def client(monkeypatch):
     session = AsyncMock()
+
+    # Feature gating reads the billing catalog from the database, which this mock
+    # session cannot serve. Use the static entitlement rules the gate falls back to.
+    async def static_gate(_session, tier, feature):
+        return can(tier, feature)
+
+    monkeypatch.setattr("app.api.deps.can_gate", static_gate)
+
+    async def empty_catalog(_session):
+        return True
+
+    async def no_catalog_plan(_session, _feature):
+        raise LookupError("no billing catalog in this test")
+
+    monkeypatch.setattr("app.api.deps.catalog_is_empty", empty_catalog)
+    monkeypatch.setattr("app.api.deps.required_tier_for_gate", no_catalog_plan)
 
     async def override_session():
         yield session

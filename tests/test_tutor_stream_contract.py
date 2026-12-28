@@ -11,6 +11,7 @@ import pytest
 from app.ai.core.sse import format_sse
 from app.ai.core.stream_events import (
     ToolTracker,
+    a2ui_from_events,
     cursor_after,
     interpret_graph_event,
     is_stale_run,
@@ -18,7 +19,6 @@ from app.ai.core.stream_events import (
 )
 from app.ai.tutor.proposals import fields_for, public_proposal, resume_command
 from app.ai.tutor.runs import hub
-from app.ai.tutor.ui_blocks import UiStreamFilter, split_ui, validate_ui_block
 from app.core.errors import ApiError
 
 
@@ -125,7 +125,7 @@ def test_open_tool_is_closed_before_the_turn_ends():
 
 
 def test_partial_log_keeps_student_text_only():
-    content, ui, tools = partial_from_events(
+    content, tools = partial_from_events(
         [
             {"event": "token", "data": {"text": "Hello"}},
             {
@@ -147,14 +147,8 @@ def test_partial_log_keeps_student_text_only():
                     "summary": "Looking up the catalogue…",
                 },
             },
-            {
-                "event": "ui",
-                "data": {
-                    "id": "ui_1",
-                    "component": "worked_example",
-                    "props": {"problem": "2+2", "steps": ["4"]},
-                },
-            },
+            # A card frame never changes the visible text or the tool steps.
+            {"event": "a2ui", "data": {"messages": [{"version": "1.0"}]}},
         ]
     )
     assert content == "Hello"
@@ -167,7 +161,6 @@ def test_partial_log_keeps_student_text_only():
         }
     ]
     assert "secret" not in json.dumps(tools)
-    assert ui[0]["component"] == "worked_example"
 
 
 def test_proposal_fields_are_editable_keys_only():
@@ -219,50 +212,6 @@ def test_resume_merges_edits_and_rejects_a_bad_payload():
         resume_command(pending, True, {"classLevel": "SS2-EXTRA"})
 
 
-def test_study_cards_drop_answers_html_and_unknown_components():
-    visible, blocks = split_ui(
-        "See this.\n\n```ui\n"
-        '{"component":"worked_example","props":{"problem":"Find <b>x</b>",'
-        '"steps":["Add 2","Divide"]}}\n'
-        "```\n\n```ui\n"
-        '{"component":"practice_question","props":{"prompt":"2+2",'
-        '"choices":["3","4"],"answer":"4"}}\n'
-        "```\n\n```ui\n"
-        '{"component":"html_blob","props":{"html":"<p>no</p>"}}\n'
-        "```"
-    )
-    assert "```ui" not in visible
-    assert visible.startswith("See this.")
-    assert len(blocks) == 1
-    assert blocks[0]["id"] == "ui_1"
-    assert blocks[0]["props"]["problem"] == "Find x"
-    assert len(blocks[0]["props"]["steps"]) == 2
-    too_many = validate_ui_block(
-        {
-            "component": "worked_example",
-            "props": {"problem": "x", "steps": [str(i) for i in range(9)]},
-        }
-    )
-    assert too_many is None
-    question = validate_ui_block(
-        {
-            "component": "practice_question",
-            "props": {"prompt": "Capital of Mali?", "choices": ["Bamako", "Dakar"]},
-        }
-    )
-    assert question is not None
-    assert "answer" not in json.dumps(question)
-    assert set(question["props"]) <= {"prompt", "choices"}
-
-
-def test_token_filter_holds_back_the_ui_fence():
-    filt = UiStreamFilter()
-    assert filt.push("Hello ") == "Hello "
-    assert filt.push("```ui\n") == ""
-    assert filt.push('{"component":"worked_example"}') == ""
-    assert filt.flush_tail() == ""
-
-
 async def test_run_keeps_going_after_the_subscriber_disconnects():
     hub.reset()
     run = hub.create("student-1", "thread-1", "run-1")
@@ -284,3 +233,61 @@ async def test_run_keeps_going_after_the_subscriber_disconnects():
     replayed = [frame async for frame in run.iter_after(1)]
     assert [frame["id"] for frame in replayed] == ["2"]
     hub.reset()
+
+
+def test_answer_keys_are_found_at_any_depth_and_in_any_case():
+    from app.ai.core.genui.sanitize import has_forbidden_key
+
+    assert has_forbidden_key({"props": {"extra": {"meta": [{"Solution": "4"}]}}})
+    assert has_forbidden_key({"ANSWER": "4"})
+    assert has_forbidden_key([{"x": {"markScheme": "..."}}])
+    assert not has_forbidden_key(
+        {"prompt": "What is the answer to life?", "choices": ["a"]}
+    )
+
+
+def test_message_out_sends_surfaces_under_a2ui_only():
+    """The frontend reads `a2ui`; the old `ui` key is gone from the wire."""
+    from types import SimpleNamespace
+
+    from app.ai.tutor.service import _message_out
+
+    surface = [{"version": "1.0", "createSurface": {"surfaceId": "ui"}}]
+    message = SimpleNamespace(
+        id="m1",
+        role="assistant",
+        content="hi",
+        grounded_on=None,
+        ui=None,
+        a2ui=surface,
+        tools=None,
+        created_at=datetime(2026, 11, 25, tzinfo=UTC),
+    )
+    out = _message_out(message)
+    assert out["a2ui"] == surface
+    assert "ui" not in out and "blocks" not in out
+    assert set(out) == {
+        "id",
+        "role",
+        "content",
+        "groundedOn",
+        "a2ui",
+        "tools",
+        "createdAt",
+    }
+
+
+def test_a2ui_messages_rebuild_from_the_run_log():
+    surface = {"version": "1.0", "createSurface": {"surfaceId": "ui"}}
+    update = {"version": "1.0", "updateComponents": {"surfaceId": "ui"}}
+    frames = [
+        {"event": "a2ui", "data": {"messages": [surface]}},
+        {"event": "token", "data": {"text": "hi"}},
+        {"event": "a2ui", "data": {"messages": [update]}},
+    ]
+    assert a2ui_from_events(frames) == [surface, update]
+    final = frames + [{"event": "assistantMessage", "data": {"a2ui": [surface]}}]
+    assert a2ui_from_events(final) == [surface]
+    guarded = frames + [{"event": "assistantMessage", "data": {"a2ui": []}}]
+    assert a2ui_from_events(guarded) == []
+    assert a2ui_from_events([{"event": "a2ui", "data": "junk"}, None]) == []

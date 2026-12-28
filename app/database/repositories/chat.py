@@ -3,7 +3,13 @@
 from sqlalchemy import exists, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.database.models.chat import ChatFeedback, ChatMessage, ChatThread, RagIndexJob
+from app.database.models.chat import (
+    ChatFeedback,
+    ChatMessage,
+    ChatThread,
+    RagIndexJob,
+    TutorQuiz,
+)
 from app.database.repositories.base import BaseRepository
 
 
@@ -80,7 +86,12 @@ class ChatFeedbackRepository(BaseRepository[ChatFeedback]):
     model = ChatFeedback
 
 
+class TutorQuizRepository(BaseRepository[TutorQuiz]):
+    model = TutorQuiz
+
+
 chat_threads_repository = ChatThreadRepository()
 chat_messages_repository = ChatMessageRepository()
 rag_index_jobs_repository = RagIndexJobRepository()
 chat_feedback_repository = ChatFeedbackRepository()
+tutor_quizzes_repository = TutorQuizRepository()

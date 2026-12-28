@@ -19,22 +19,26 @@ from app.ai.admin.prompts import (
     DOMAIN_PROMPT,
 )
 from app.ai.admin.tools import ensure_admin_tools, tools_for
-from app.ai.admin.tools.registry import DOMAINS
+from app.ai.admin.tools.registry import DOMAINS, capability_catalog
 from app.ai.core.action import (
     action_history,
     await_action_approval,
+    capabilities_prompt,
     inspect_action_tools,
+    load_tools,
     route_after_action_agent,
     route_after_approval,
     route_after_inspect,
+    run_tools_with_loading,
 )
+from app.ai.core.genui.guidance import TOOL_CARDS_GUIDANCE
 from app.ai.core.guardrails import (
     apply_output_guard,
     guard_output,
-    run_guarded_tools,
 )
-from app.ai.core.llm import get_chat_model, get_grader_model
+from app.ai.core.llm import get_chat_model, get_grader_model, structured_output
 from app.ai.core.message_text import visible_assistant_text
+from app.core.config import settings
 from app.core.logger import logger
 
 RECURSION_LIMIT = 40
@@ -91,7 +95,7 @@ class RouteDecision(BaseModel):
 
 
 class DomainDecision(BaseModel):
-    domains: list[str] = Field(min_length=1, max_length=2)
+    domains: list[str] = Field(description="One or two area names.")
 
 
 def _normalise(text: str) -> str:
@@ -137,10 +141,8 @@ def _known_domains(names: list[str]) -> list[str]:
 def _llm_route(question: str) -> str:
     try:
         prompt = CLASSIFY_PROMPT.format(question=question)
-        result = (
-            get_grader_model()
-            .with_structured_output(RouteDecision)
-            .invoke([{"role": "user", "content": prompt}])
+        result = structured_output(get_grader_model(), RouteDecision).invoke(
+            [{"role": "user", "content": prompt}]
         )
         if isinstance(result, RouteDecision):
             route = result.route
@@ -155,10 +157,8 @@ def _llm_route(question: str) -> str:
 def _llm_domains(question: str) -> list[str]:
     prompt = DOMAIN_PROMPT.format(domains=", ".join(DOMAINS), question=question)
     try:
-        result = (
-            get_grader_model()
-            .with_structured_output(DomainDecision)
-            .invoke([{"role": "user", "content": prompt}])
+        result = structured_output(get_grader_model(), DomainDecision).invoke(
+            [{"role": "user", "content": prompt}]
         )
         if isinstance(result, DomainDecision):
             raw = result.domains
@@ -221,6 +221,15 @@ async def chitchat_node(state: AdminAstraState) -> dict[str, Any]:
     return {"messages": [response]}
 
 
+def _action_prompt(domains: str, *, is_owner: bool = False) -> str:
+    text = ACTION_SYSTEM.format(domains=domains)
+    names = [item.strip() for item in domains.split(",") if item.strip()]
+    text += capabilities_prompt(capability_catalog(is_owner=is_owner), names)
+    if settings.ai_admin_astra_a2ui_enabled:
+        text += TOOL_CARDS_GUIDANCE
+    return text
+
+
 def action_agent_node(state: AdminAstraState) -> dict[str, Any]:
     ensure_admin_tools()
     ctx = get_admin_tool_context()
@@ -232,21 +241,22 @@ def action_agent_node(state: AdminAstraState) -> dict[str, Any]:
             ]
         }
     domains = ", ".join(state.get("domains") or [])
-    model = get_chat_model().bind_tools(bound)
+    model = get_chat_model().bind_tools([*bound, load_tools])
     history = action_history(state.get("messages") or [])
-    response = model.invoke(
-        [SystemMessage(content=ACTION_SYSTEM.format(domains=domains)), *history]
-    )
+    prompt = _action_prompt(domains, is_owner=ctx.is_owner)
+    response = model.invoke([SystemMessage(content=prompt), *history])
     return {"messages": [response]}
 
 
 async def action_tools_node(state: AdminAstraState) -> dict[str, Any]:
     ensure_admin_tools()
     ctx = get_admin_tool_context()
-    bound = tools_for(list(state.get("domains") or []), is_owner=ctx.is_owner)
-    if not bound:
-        return {}
-    return await run_guarded_tools(cast(dict[str, Any], state), bound, audience="admin")
+    return await run_tools_with_loading(
+        cast(dict[str, Any], state),
+        catalog=capability_catalog(is_owner=ctx.is_owner),
+        tools_for=lambda domains: tools_for(domains, is_owner=ctx.is_owner),
+        audience="admin",
+    )
 
 
 async def execute_action_node(state: AdminAstraState) -> dict[str, Any]:

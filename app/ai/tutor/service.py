@@ -15,6 +15,14 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.ai.core.checkpointer import get_checkpointer
+from app.ai.core.genui import (
+    A2uiTurn,
+    has_a2ui_markup,
+    reply_or_apology,
+    strip_a2ui,
+)
+from app.ai.core.genui.build import SurfaceCollector
+from app.ai.core.genui.legacy import legacy_ui_to_a2ui
 from app.ai.core.guardrails import (
     apply_output_guard,
     canned_reply,
@@ -32,6 +40,7 @@ from app.ai.core.stream_control import (
 )
 from app.ai.core.stream_events import (
     ToolTracker,
+    a2ui_from_events,
     interpret_graph_event,
     is_stale_run,
     partial_from_events,
@@ -51,13 +60,17 @@ from app.ai.tutor.runs import (
     should_clear_stored_run,
     visible_active_run,
 )
+from app.ai.tutor.surfaces import (
+    proposal_outcome,
+    proposal_surface,
+    surface_for_tool,
+)
 from app.ai.tutor.tools.context import (
     load_tool_context,
     reset_tool_context,
     set_tool_context,
 )
 from app.ai.tutor.tracing import with_tutor_trace
-from app.ai.tutor.ui_blocks import UiStreamFilter, split_ui
 from app.api.schemas import (
     TutorActionResumeIn,
     TutorFeedbackIn,
@@ -114,7 +127,8 @@ def _message_out(message: ChatMessage) -> dict:
         "role": message.role,
         "content": message.content,
         "groundedOn": message.grounded_on or [],
-        "ui": list(message.ui or []),
+        # Messages saved before A2UI keep their cards: converted on read.
+        "a2ui": list(message.a2ui or []) or legacy_ui_to_a2ui(message.ui),
         "tools": list(message.tools or []),
         "createdAt": message.created_at.isoformat() if message.created_at else None,
     }
@@ -443,6 +457,9 @@ async def _owned_thread(
     return thread
 
 
+owned_thread = _owned_thread
+
+
 def _graph_config(thread: ChatThread) -> RunnableConfig:
     return {"configurable": {"thread_id": thread.id, "user_id": thread.user_id}}
 
@@ -583,7 +600,9 @@ async def _run_graph_and_persist(
     store = get_memory_store()
     graph = get_tutor_graph(checkpointer=checkpointer, store=store)
     config = _graph_config(thread)
-    token = set_tool_context(await load_tool_context(session, thread.user_id))
+    token = set_tool_context(
+        await load_tool_context(session, thread.user_id, thread.id)
+    )
     pending: dict | None = None
     proposal: dict | None = None
     try:
@@ -602,10 +621,14 @@ async def _run_graph_and_persist(
                 role="assistant",
                 content=str(proposal["summary"]),
                 grounded_on=[proposal],
+                a2ui=(
+                    proposal_surface(proposal) if settings.ai_tutor_a2ui_enabled else []
+                )
+                or None,
             )
         else:
             reply_msg = result["messages"][-1]
-            content, blocks = split_ui(
+            content = strip_a2ui(
                 visible_assistant_text(getattr(reply_msg, "content", ""))
             )
             out_decision = await guard_output(content, audience="student")
@@ -620,7 +643,6 @@ async def _run_graph_and_persist(
                     if out_decision.action != "pass"
                     else (result.get("citations") or [])
                 ),
-                ui=None if out_decision.action != "pass" else (blocks or None),
             )
     finally:
         reset_tool_context(token)
@@ -666,30 +688,29 @@ async def _commit_assistant(
     *,
     content: str,
     grounded_on: list | None,
-    ui: list | None = None,
     tools: list | None = None,
-) -> tuple[dict, list]:
-    visible, blocks = split_ui(content)
+    a2ui: list | None = None,
+) -> dict:
+    visible = strip_a2ui(content)
     out_decision = await guard_output(visible, audience="student")
     if out_decision.action != "pass":
         visible = apply_output_guard(visible, out_decision, audience="student")
-        blocks = []
         grounded_on = []
-        ui = None
-    saved_ui = blocks or list(ui or [])
+        a2ui = None
+    visible = reply_or_apology(visible, bool(a2ui))
     assistant = ChatMessage(
         id=cuid(),
         thread_id=thread.id,
         role="assistant",
         content=visible,
         grounded_on=grounded_on or [],
-        ui=saved_ui or None,
         tools=list(tools) if tools else None,
+        a2ui=list(a2ui) if a2ui else None,
     )
     await chat_messages_repository.add(session, assistant, flush=True)
     thread.updated_at = utcnow()
     await session.commit()
-    return _message_out(assistant), saved_ui
+    return _message_out(assistant)
 
 
 async def _materialise_stale_run(session: AsyncSession, thread: ChatThread) -> bool:
@@ -697,14 +718,15 @@ async def _materialise_stale_run(session: AsyncSession, thread: ChatThread) -> b
     if not should_clear_stored_run(thread):
         return False
     frames = thread.run_events if isinstance(thread.run_events, list) else []
-    content, ui, tools = partial_from_events(frames)
+    content, tools = partial_from_events(frames)
+    surface = a2ui_from_events(frames)
     messages = await chat_messages_repository.for_thread(session, thread.id)
     last_user = -1
     for index, message in enumerate(messages):
         if message.role == "user":
             last_user = index
     already = any(message.role == "assistant" for message in messages[last_user + 1 :])
-    if not already and (content or ui):
+    if not already and (content or surface):
         await chat_messages_repository.add(
             session,
             ChatMessage(
@@ -713,8 +735,8 @@ async def _materialise_stale_run(session: AsyncSession, thread: ChatThread) -> b
                 role="assistant",
                 content=content,
                 grounded_on=[],
-                ui=ui or None,
                 tools=tools or None,
+                a2ui=surface or None,
             ),
             flush=True,
         )
@@ -876,7 +898,8 @@ async def _produce_tutor_run(
 ) -> None:
     """Run the graph on its own task. Disconnect does not cancel it."""
     tools = ToolTracker()
-    ui_filter = UiStreamFilter()
+    a2ui_turn = A2uiTurn() if settings.ai_tutor_a2ui_enabled else None
+    surfaces = SurfaceCollector()
     heartbeat: asyncio.Task | None = None
     log: RunLog | None = None
     thread: ChatThread | None = None
@@ -889,6 +912,33 @@ async def _produce_tutor_run(
             await run.publish(event, data)
             if log is not None:
                 await log.note(force=force or event != "token")
+
+        async def flush_a2ui() -> None:
+            """Finish the A2UI stream: release held text, send last messages."""
+            if a2ui_turn is None:
+                return
+            text, messages = a2ui_turn.close()
+            if text:
+                await emit("token", {"text": text})
+            if messages:
+                await emit("a2ui", {"messages": messages}, force=True)
+
+        def a2ui_for(full: str) -> list | None:
+            """Surfaces to keep: cards built from tool results, plus the
+            model's own UI when its block is in the final text (it is not if
+            the output guard replaced the reply)."""
+            if a2ui_turn is None:
+                return None
+            written = a2ui_turn.messages if has_a2ui_markup(full) else []
+            return [*surfaces.messages, *written] or None
+
+        async def emit_tool_surface(tool_name: str, output: Any) -> None:
+            """Show a card for a finished read tool, built from its real data."""
+            if a2ui_turn is None:
+                return
+            fresh = surfaces.add(surface_for_tool(tool_name, output))
+            if fresh:
+                await emit("a2ui", {"messages": fresh}, force=True)
 
         async def emit_closes(phase: str) -> None:
             for payload in tools.close_remaining(phase):
@@ -979,14 +1029,12 @@ async def _produce_tutor_run(
 
             input_decision = await guard_input(text_value, audience="student")
             if input_decision.action != "pass":
-                message, blocks = await _commit_assistant(
+                message = await _commit_assistant(
                     session,
                     thread,
                     content=canned_reply(input_decision.action, "student"),
                     grounded_on=[],
                 )
-                for block in blocks:
-                    await emit("ui", block, force=True)
                 await emit("assistantMessage", message, force=True)
                 await emit(
                     "done",
@@ -1006,7 +1054,9 @@ async def _produce_tutor_run(
             store = get_memory_store()
             graph = get_tutor_graph(checkpointer=checkpointer, store=store)
             config = _graph_config(thread)
-            token = set_tool_context(await load_tool_context(session, thread.user_id))
+            token = set_tool_context(
+                await load_tool_context(session, thread.user_id, thread.id)
+            )
             cancelled = False
             try:
                 async for event in graph.astream_events(
@@ -1022,6 +1072,10 @@ async def _produce_tutor_run(
                     graph_kind = event.get("event")
                     name = event.get("name")
                     node = (event.get("metadata") or {}).get("langgraph_node")
+                    if graph_kind == "on_tool_end":
+                        await emit_tool_surface(
+                            str(name or ""), (event.get("data") or {}).get("output")
+                        )
                     if graph_kind == "on_chat_model_stream" and node in _ANSWER_NODES:
                         chunk = event.get("data", {}).get("chunk")
                         piece = None
@@ -1030,9 +1084,15 @@ async def _produce_tutor_run(
                         piece_text = visible_assistant_text(piece, strip=False)
                         if piece_text:
                             final_text_parts.append(piece_text)
-                            safe = ui_filter.push(piece_text)
-                            if safe:
-                                await emit("token", {"text": safe})
+                            shown = piece_text
+                            if a2ui_turn is not None:
+                                shown, ui_messages = a2ui_turn.feed(piece_text)
+                                if ui_messages:
+                                    await emit(
+                                        "a2ui", {"messages": ui_messages}, force=True
+                                    )
+                            if shown:
+                                await emit("token", {"text": shown})
                     elif graph_kind == "on_chain_end" and name in _ANSWER_NODES:
                         output = event.get("data", {}).get("output") or {}
                         citations = output.get("citations") or citations
@@ -1049,20 +1109,17 @@ async def _produce_tutor_run(
 
             if cancelled or should_stop(thread.id, run.run_id):
                 await emit_closes("failed")
-                tail = ui_filter.flush_tail()
-                if tail:
-                    await emit("token", {"text": tail})
+                await flush_a2ui()
                 full = "".join(final_text_parts).strip()
                 if full:
-                    message, blocks = await _commit_assistant(
+                    message = await _commit_assistant(
                         session,
                         thread,
                         content=full,
                         grounded_on=citations,
                         tools=_tool_snapshot(tools),
+                        a2ui=a2ui_for(full),
                     )
-                    for block in blocks:
-                        await emit("ui", block, force=True)
                     await emit("assistantMessage", message, force=True)
                 await emit(
                     "done",
@@ -1089,11 +1146,21 @@ async def _produce_tutor_run(
                     content=str(proposal["summary"]),
                     grounded_on=[proposal],
                     tools=_tool_snapshot(tools) or None,
+                    a2ui=(
+                        [*surfaces.messages, *proposal_surface(proposal)]
+                        if a2ui_turn is not None
+                        else []
+                    )
+                    or None,
                 )
                 await chat_messages_repository.add(session, assistant, flush=True)
                 thread.updated_at = utcnow()
                 await session.commit()
                 await emit("actionProposal", proposal, force=True)
+                if assistant.a2ui:
+                    await emit(
+                        "a2ui", {"messages": proposal_surface(proposal)}, force=True
+                    )
                 message = _message_out(assistant)
                 message["paused"] = True
                 message["pendingAction"] = proposal
@@ -1113,15 +1180,11 @@ async def _produce_tutor_run(
                 return
 
             await emit_closes("done")
-            tail = ui_filter.flush_tail()
-            if tail:
-                await emit("token", {"text": tail})
+            await flush_a2ui()
             full = "".join(final_text_parts).strip()
             if not full:
                 assistant = await _run_graph_and_persist(session, thread, text_value)
                 await session.commit()
-                for block in assistant.get("ui") or []:
-                    await emit("ui", block, force=True)
                 await emit("assistantMessage", assistant, force=True)
                 await emit(
                     "done",
@@ -1135,15 +1198,14 @@ async def _produce_tutor_run(
                 )
                 return
 
-            message, blocks = await _commit_assistant(
+            message = await _commit_assistant(
                 session,
                 thread,
                 content=full,
                 grounded_on=citations,
                 tools=_tool_snapshot(tools),
+                a2ui=a2ui_for(full),
             )
-            for block in blocks:
-                await emit("ui", block, force=True)
             await emit("assistantMessage", message, force=True)
             await emit(
                 "done",
@@ -1167,6 +1229,7 @@ async def _produce_tutor_run(
                         content="".join(final_text_parts).strip(),
                         grounded_on=citations,
                         tools=_tool_snapshot(tools),
+                        a2ui=a2ui_for("".join(final_text_parts)),
                     )
             with contextlib.suppress(Exception):
                 await emit_closes("failed")
@@ -1330,9 +1393,30 @@ def _outcome_text(result: dict) -> str:
     return ""
 
 
+async def validate_resume(
+    session: AsyncSession, user_id: str, thread_id: str, body: TutorActionResumeIn
+) -> None:
+    """Reject a bad resume with a normal HTTP error, before any SSE bytes go out.
+
+    Once a streaming response has started, an error cannot change its status; it
+    would only cut the stream. The checks are the same ones ``_resume_graph``
+    makes, so a request that passes here fails there only for a real graph error.
+    """
+    thread = await _owned_thread(session, user_id, thread_id)
+    graph = get_tutor_graph(checkpointer=get_checkpointer(), store=get_memory_store())
+    pending = _interrupt_value(await graph.aget_state(_graph_config(thread)))
+    if pending is None:
+        raise ApiError(409, "No action waiting for approval")
+    if body.actionId and pending.get("actionId") != body.actionId:
+        raise ApiError(409, "That action is no longer pending")
+    resume_command(pending, body.approved, body.args)
+
+
 async def _resume_graph(
     session: AsyncSession, thread: ChatThread, body: TutorActionResumeIn
-) -> tuple[dict, dict | None, dict | None]:
+) -> tuple[dict | None, dict | None, dict | None]:
+    """Run the decision. The first item is the follow-up message, or None when
+    the approval card itself shows the outcome (then no message is added)."""
     graph = get_tutor_graph(checkpointer=get_checkpointer(), store=get_memory_store())
     config = _graph_config(thread)
     snapshot = await graph.aget_state(config)
@@ -1342,7 +1426,9 @@ async def _resume_graph(
     if body.actionId and pending.get("actionId") != body.actionId:
         raise ApiError(409, "That action is no longer pending")
     payload = resume_command(pending, body.approved, body.args)
-    token = set_tool_context(await load_tool_context(session, thread.user_id))
+    token = set_tool_context(
+        await load_tool_context(session, thread.user_id, thread.id)
+    )
     try:
         result = await graph.ainvoke(
             Command(resume=payload),
@@ -1357,21 +1443,40 @@ async def _resume_graph(
     action_id = str(pending.get("actionId") or body.actionId or "")
     settled = await _settle_proposal_message(session, thread.id, action_id, status)
     await _finish_paused_run(thread)
-    assistant = ChatMessage(
-        id=cuid(),
-        thread_id=thread.id,
-        role="assistant",
-        content=text,
-        grounded_on=[],
-    )
-    await chat_messages_repository.add(session, assistant, flush=True)
-    thread.updated_at = utcnow()
-    await session.flush()
     action_result = result.get("action_result")
     if not isinstance(action_result, dict):
         action_result = None
+    # When the approval card is a surface, update it in place with the outcome
+    # (done, dismissed or failed) instead of adding a message below it.
+    update = (
+        proposal_outcome(
+            list(settled.a2ui or []),
+            approved=body.approved,
+            result=action_result,
+            tool=str(pending.get("tool") or ""),
+        )
+        if settled is not None
+        else []
+    )
+    assistant_out: dict | None = None
+    if settled is not None and update:
+        settled.a2ui = [*(settled.a2ui or []), *update]
+        # Keep the outcome in the history the model sees on the next turn.
+        settled.content = f"{settled.content}\n\n{text}".strip()
+    else:
+        assistant = ChatMessage(
+            id=cuid(),
+            thread_id=thread.id,
+            role="assistant",
+            content=text,
+            grounded_on=[],
+        )
+        await chat_messages_repository.add(session, assistant, flush=True)
+        assistant_out = _message_out(assistant)
+    thread.updated_at = utcnow()
+    await session.flush()
     return (
-        _message_out(assistant),
+        assistant_out,
         action_result,
         (_message_out(settled) if settled is not None else None),
     )
@@ -1415,7 +1520,8 @@ async def stream_resume_tutor_action(
         }
         if proposal_message is not None:
             yield {"event": "proposalSettled", "data": proposal_message}
-        yield {"event": "assistantMessage", "data": message}
+        if message is not None:
+            yield {"event": "assistantMessage", "data": message}
         yield {
             "event": "done",
             "data": {

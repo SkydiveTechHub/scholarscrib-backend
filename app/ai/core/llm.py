@@ -36,19 +36,31 @@ def _export_provider_keys() -> None:
 @lru_cache(maxsize=8)
 def get_chat_model(model: str | None = None) -> BaseChatModel:
     _export_provider_keys()
-    return init_chat_model(model or settings.llm_model, temperature=0.2)
+    return init_chat_model(model or settings.llm_model)
 
 
 @lru_cache(maxsize=8)
 def get_grader_model(model: str | None = None) -> BaseChatModel:
     _export_provider_keys()
-    return init_chat_model(model or settings.effective_grader_model, temperature=0)
+    return init_chat_model(model or settings.effective_grader_model)
 
 
 @lru_cache(maxsize=4)
 def get_embeddings(model: str | None = None) -> Embeddings:
     _export_provider_keys()
     return init_embeddings(model or settings.embedding_model)
+
+
+def structured_output(model: BaseChatModel, schema: type):
+    """``with_structured_output`` via native JSON schema where the provider has it.
+
+    Forced tool calling, the default, is rejected or warned about on Anthropic
+    models with thinking on. Providers without ``json_schema`` fall back.
+    """
+    try:
+        return model.with_structured_output(schema, method="json_schema")
+    except (TypeError, ValueError, NotImplementedError):
+        return model.with_structured_output(schema)
 
 
 def clear_model_caches() -> None:

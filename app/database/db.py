@@ -70,6 +70,12 @@ def get_session() -> AsyncSession:
 
 
 class Base(AsyncAttrs, DeclarativeBase):
+    # DB-generated defaults (createdAt) and onupdate values (updatedAt) are
+    # fetched in the same INSERT/UPDATE via RETURNING. Without this, a flushed
+    # `onupdate=func.now()` column is expired and reading it afterwards in async
+    # code raises MissingGreenlet.
+    __mapper_args__ = {"eager_defaults": True}
+
     def to_dict(self):
         return {
             column.key: getattr(self, column.key)

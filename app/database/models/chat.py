@@ -62,9 +62,40 @@ class ChatMessage(Base):
     role: Mapped[str] = mapped_column(String)  # user | assistant | system
     content: Mapped[str] = mapped_column(Text)
     grounded_on: Mapped[list | None] = mapped_column("groundedOn", JSONB)
+    # Deprecated. Cards saved before A2UI, as {id, component, props}. Read-only:
+    # they are converted to ``a2ui`` when a message is read (genui/legacy.py).
+    # The column stays so old chats keep their cards; drop it in a later
+    # migration once those chats no longer matter.
     ui: Mapped[list | None] = mapped_column("ui", JSONB, nullable=True, default=None)
     tools: Mapped[list | None] = mapped_column(
         "tools", JSONB, nullable=True, default=None
+    )
+    # A2UI protocol messages (createSurface, updateComponents, ...) in order.
+    a2ui: Mapped[list | None] = mapped_column(
+        "a2ui", JSONB, nullable=True, default=None
+    )
+    created_at: Mapped[datetime] = timestamp_column("createdAt")
+
+
+class TutorQuiz(Base):
+    """A quiz Astra set in a chat. The answer key never leaves the server."""
+
+    __tablename__ = "TutorQuiz"
+    __table_args__ = (Index("TutorQuiz_threadId_idx", "threadId"),)
+
+    id: Mapped[str] = id_column()
+    thread_id: Mapped[str] = mapped_column(
+        "threadId", ForeignKey("ChatThread.id", ondelete="CASCADE")
+    )
+    user_id: Mapped[str] = mapped_column(
+        "userId", ForeignKey("User.id", ondelete="CASCADE")
+    )
+    title: Mapped[str | None] = mapped_column(String, nullable=True)
+    # [{"prompt", "choices", "answerIndex", "explanation"}]
+    questions: Mapped[list] = mapped_column("questions", JSONB)
+    # {"0": {"choice": 1, "correct": true}}; one entry per answered question.
+    answers: Mapped[dict] = mapped_column(
+        "answers", JSONB, nullable=False, default=dict
     )
     created_at: Mapped[datetime] = timestamp_column("createdAt")
 

@@ -35,6 +35,8 @@ class Settings(BaseSettings):
 
     auth_secret: str
     admin_auth_secret: str
+    # Separate cookie/JWT realm for Tutor Centers (`/center/api/*`).
+    tutor_auth_secret: str
     auth_google_id: str | None
     auth_google_secret: str | None
     app_url: str
@@ -54,6 +56,9 @@ class Settings(BaseSettings):
     billing_intro_days: int = 30
     billing_reminder_lead_days: str = "7,1"
     billing_grace_days: int = 3
+    # Open every gated feature to every student (they are treated as PREMIUM).
+    # Stored tiers are untouched; unset to restore normal gating.
+    free_access: bool = False
 
     cloudinary_cloud_name: str | None
     cloudinary_api_key: str | None
@@ -88,6 +93,12 @@ class Settings(BaseSettings):
 
     # AI tutor / RAG (provider-agnostic; switch via provider:model strings)
     ai_tutor_enabled: bool = False
+    # Astra answers with A2UI surfaces (cards, charts, quizzes) beside the text.
+    # On by default; set a flag to false to fall back to plain text.
+    ai_tutor_a2ui_enabled: bool = True
+    # The same for the admin and center (tutor-owner) Astras.
+    ai_admin_astra_a2ui_enabled: bool = True
+    ai_center_astra_a2ui_enabled: bool = True
     llm_model: str = "openai:gpt-4.1-mini"
     llm_grader_model: str | None = None
     embedding_model: str = "openai:text-embedding-3-small"
@@ -136,6 +147,11 @@ class Settings(BaseSettings):
         if self.auth_secret == self.admin_auth_secret:
             raise ValueError(
                 "ADMIN_AUTH_SECRET must be set and must differ from AUTH_SECRET"
+            )
+        if self.tutor_auth_secret in {self.auth_secret, self.admin_auth_secret}:
+            raise ValueError(
+                "TUTOR_AUTH_SECRET must be set and must differ from "
+                "AUTH_SECRET and ADMIN_AUTH_SECRET"
             )
         return self
 
