@@ -41,6 +41,15 @@ def test_shelf_is_limited_to_core_and_the_students_track():
     assert names == ["English", "Physics"]
 
 
+def test_shelf_offers_literature_to_every_track():
+    literature = _subject(
+        id="s2", slug="literature-in-english", track_category="ARTS"
+    )
+    for track in ("SCIENCE", "COMMERCIAL", "VOCATIONAL"):
+        shelf = library_shelf([literature], {}, track)
+        assert [row["slug"] for row in shelf] == ["literature-in-english"]
+
+
 def test_shelf_without_a_track_lists_everything():
     subjects = [
         _subject(id="s1", track_category="CORE"),
