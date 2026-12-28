@@ -6,6 +6,7 @@ from fastapi import APIRouter, Depends
 from pydantic import BaseModel, Field
 
 from app.api.deps import TutorPrincipal, require_tutor
+from app.api.responses import MockOptionsOut
 from app.database.db import AnSession
 from app.services.centers.assignments import (
     CloseAssignmentService,
@@ -14,6 +15,7 @@ from app.services.centers.assignments import (
     ExtendAssignmentService,
     GenerateAssignmentPaperService,
     GetAssignmentService,
+    GetMockScopeOptionsService,
     ListAssignmentsService,
     PublishAssignmentService,
     UpdateAssignmentService,
@@ -102,6 +104,22 @@ async def create_assignment(
     tutor: Annotated[TutorPrincipal, Depends(require_tutor)],
 ):
     return await CreateAssignmentService(session, tutor.id, center_id, body).process()
+
+
+@router.get("/centers/{center_id}/mock-exam/options", response_model=MockOptionsOut)
+async def mock_exam_options(
+    center_id: str,
+    session: AnSession,
+    tutor: Annotated[TutorPrincipal, Depends(require_tutor)],
+    examType: str | None = None,
+):
+    """Question counts per class level and term, for scoping a mock exam.
+
+    Without an examType the counts span every board.
+    """
+    return await GetMockScopeOptionsService(
+        session, tutor.id, center_id, examType
+    ).process()
 
 
 @router.get("/centers/{center_id}/assignments")
