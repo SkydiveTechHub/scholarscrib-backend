@@ -41,7 +41,13 @@ def _cohere(model: str):
     return CohereRerank(model=model, top_n=settings.rag_rerank_k)
 
 
+# Rerankers that could not be loaded. Loading one can mean a download, so a
+# wrong name must not be tried again on every answer.
+_unavailable: set[str] = set()
+
+
 def clear_reranker_cache() -> None:
+    _unavailable.clear()
     _flashrank.cache_clear()
     _cohere.cache_clear()
 
@@ -52,13 +58,18 @@ def rerank_documents(
     k = top_k or settings.rag_rerank_k
     if not documents:
         return []
-    if not settings.reranker_model:
+    spec = settings.reranker_model
+    if not spec or spec in _unavailable:
         return documents[:k]
 
-    provider, model = _parse_reranker(settings.reranker_model)
+    provider, model = _parse_reranker(spec)
     try:
         if provider in ("flashrank", "local"):
-            compressor = _flashrank(model)
+            try:
+                compressor = _flashrank(model)
+            except Exception:
+                _unavailable.add(spec)
+                raise
             return list(compressor.compress_documents(documents, query))[:k]
         if provider == "cohere":
             compressor = _cohere(model)

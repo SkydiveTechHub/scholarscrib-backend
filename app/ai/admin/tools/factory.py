@@ -8,10 +8,10 @@ from typing import Any, cast
 from langchain_core.tools import StructuredTool
 from pydantic import BaseModel, Field, ValidationError, create_model
 
-from app.ai.admin.compact import dumps, error_payload
 from app.ai.admin.context import AdminToolContext, get_admin_tool_context
 from app.ai.admin.tools.registry import AdminToolSpec, register_admin_tool
 from app.ai.core.hitl import encode_proposal
+from app.ai.core.results import dumps, error_payload
 
 
 class EmptyArgs(BaseModel):
@@ -85,8 +85,7 @@ def register_mutation[ArgsT: BaseModel](
         try:
             parsed = schema.model_validate(kwargs)
         except ValidationError as exc:
-            message = exc.errors()[0].get("msg", "Invalid arguments")
-            return dumps({"ok": False, "error": message})
+            return error_payload(exc)
         payload = parsed.model_dump(mode="json")
         summary = payload.pop("summary")
         return encode_proposal(

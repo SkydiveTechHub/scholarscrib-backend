@@ -10,6 +10,8 @@ from __future__ import annotations
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from langchain_core.messages.utils import trim_messages
 
+from app.ai.core.message_text import with_note
+
 _ACTION_HISTORY_LIMIT = 12
 
 
@@ -93,30 +95,36 @@ def _drop_thinking(window: list) -> list:
     return [_strip_thinking(m) if isinstance(m, AIMessage) else m for m in window]
 
 
-def action_history(messages: list, *, limit: int = _ACTION_HISTORY_LIMIT) -> list:
+def action_history(
+    messages: list, *, limit: int | None = _ACTION_HISTORY_LIMIT
+) -> list:
     """Trim like LangGraph's ``trim_messages`` example, then drop broken pairs.
 
     ``start_on="human"`` and ``end_on=("human", "tool")`` keep the window valid
     at the ends. A tool result whose assistant tool call was cut out of the
     middle is removed afterward, because ``trim_messages`` leaves that result
-    in place.
+    in place. ``limit=None`` keeps everything, for a chat that is summarised.
     """
     typed = [
-        message
+        with_note(message) if isinstance(message, HumanMessage) else message
         for message in messages
         if isinstance(message, HumanMessage | AIMessage | ToolMessage)
     ]
     if not typed:
         return []
-    trimmed = trim_messages(
-        typed,
-        max_tokens=limit,
-        strategy="last",
-        token_counter=len,
-        start_on="human",
-        end_on=("human", "tool"),
-    )
-    repaired = _repair_tool_pairs(list(trimmed))
+    window = typed
+    if limit is not None:
+        window = list(
+            trim_messages(
+                typed,
+                max_tokens=limit,
+                strategy="last",
+                token_counter=len,
+                start_on="human",
+                end_on=("human", "tool"),
+            )
+        )
+    repaired = _repair_tool_pairs(window)
     if repaired:
         return _drop_thinking(repaired)
     return [message for message in typed if isinstance(message, HumanMessage)][-1:]

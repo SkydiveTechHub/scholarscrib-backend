@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 from functools import lru_cache
+from typing import Any
 
 from langchain.chat_models import init_chat_model
 from langchain.embeddings import init_embeddings
@@ -33,16 +34,38 @@ def _export_provider_keys() -> None:
         os.environ.setdefault("LANGSMITH_TRACING", "true")
 
 
+def _limits(model: str, timeout: float, effort: str | None) -> dict[str, Any]:
+    """Time limit, retries and effort, for the providers that take them."""
+    if not model.startswith(("openai:", "anthropic:", "gpt-", "claude")):
+        return {}
+    limits: dict[str, Any] = {
+        "timeout": timeout,
+        "max_retries": settings.llm_max_retries,
+    }
+    if effort:
+        limits["reasoning_effort"] = effort
+    return limits
+
+
 @lru_cache(maxsize=8)
 def get_chat_model(model: str | None = None) -> BaseChatModel:
     _export_provider_keys()
-    return init_chat_model(model or settings.llm_model)
+    name = model or settings.llm_model
+    return init_chat_model(
+        name, **_limits(name, settings.llm_timeout_seconds, settings.llm_effort)
+    )
 
 
 @lru_cache(maxsize=8)
 def get_grader_model(model: str | None = None) -> BaseChatModel:
     _export_provider_keys()
-    return init_chat_model(model or settings.effective_grader_model)
+    name = model or settings.effective_grader_model
+    return init_chat_model(
+        name,
+        **_limits(
+            name, settings.llm_grader_timeout_seconds, settings.llm_grader_effort
+        ),
+    )
 
 
 @lru_cache(maxsize=4)

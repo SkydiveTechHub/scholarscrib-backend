@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from unittest.mock import AsyncMock
+
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from langgraph.checkpoint.memory import MemorySaver
 from langgraph.types import Command
@@ -184,7 +186,7 @@ class _ScriptedModel:
     def bind_tools(self, tools):
         return self
 
-    def invoke(self, messages):
+    async def ainvoke(self, messages, **_kwargs):
         return AIMessage(
             content="",
             tool_calls=[
@@ -216,7 +218,7 @@ async def test_interrupt_then_approve_creates_plan(monkeypatch):
         "app.ai.tutor.tools.study_plan.CreateStudyPlanService", FakeCreate
     )
     ctx = TutorToolContext(
-        session=object(),  # type: ignore[arg-type]
+        session=AsyncMock(),  # type: ignore[arg-type]
         user_id="student-1",
         class_level="SS2",
         track="SCIENCE",

@@ -35,7 +35,7 @@ CASES = [
 
 
 def _arrange(monkeypatch, module, graph_name, pending, resume=None):
-    thread = SimpleNamespace(id="t1")
+    thread = SimpleNamespace(id="t1", active_run=None)
 
     async def owned(*args, **kwargs):
         return thread

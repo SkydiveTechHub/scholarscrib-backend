@@ -114,7 +114,9 @@ async def post_message_stream(
     session: AnSession,
     admin: Annotated[Admin, Depends(require_admin)],
 ):
-    run = await start_message_run(session, admin.id, thread_id, body.content)
+    run = await start_message_run(
+        session, admin.id, thread_id, body.content, body.context
+    )
     return await sse_response(run.iter_after(0))
 
 

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from contextvars import ContextVar, Token
 from dataclasses import dataclass
 
@@ -20,6 +21,9 @@ class TutorToolContext:
     tier: str
     first_name: str | None = None
     thread_id: str | None = None
+    # The student's latest message, and what lookups have returned in this chat.
+    asked: str = ""
+    looked_up: Sequence[str] = ()
 
 
 _tool_context: ContextVar[TutorToolContext | None] = ContextVar(

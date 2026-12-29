@@ -7,7 +7,7 @@ Product modules subclass ``RunLog`` to persist onto their thread table.
 from __future__ import annotations
 
 import asyncio
-import time
+import contextlib
 from collections.abc import AsyncIterator
 from typing import Any
 
@@ -16,6 +16,10 @@ from app.core.logger import logger
 from app.core.timeutil import utcnow
 
 _REPLAY_GRACE_SECONDS = 1.0
+_LOG_EVERY_SECONDS = 0.75
+
+# Frames another worker must see at once. The rest are saved in batches.
+KEY_EVENTS = frozenset({"streamStarted", "actionProposal", "done"})
 
 
 class AgentRun:
@@ -77,11 +81,17 @@ class RunLog:
     def __init__(self, thread_id: str, run: AgentRun) -> None:
         self.thread_id = thread_id
         self.run = run
-        self._last = 0.0
-        self._dirty = 0
+        self._later: asyncio.Task | None = None
+        self._lock = asyncio.Lock()
 
     def _active(self) -> dict:
         status = "paused" if self.run.status == "paused" else "running"
+        if status == "running" and any(
+            frame["event"] == "done" for frame in self.run.events[-3:]
+        ):
+            # Another worker may start the next reply while this one's events
+            # are still kept for a rejoin.
+            status = "finished"
         return {
             "runId": self.run.run_id,
             "status": status,
@@ -89,26 +99,42 @@ class RunLog:
         }
 
     async def note(self, *, force: bool = False) -> None:
-        self._dirty += 1
-        now = time.monotonic()
-        if not force and self._dirty < 16 and now - self._last < 0.25:
-            return
+        """Save now when forced, else soon, without holding up the reply."""
+        if force:
+            await self._drop_later()
+            await self.flush()
+        elif self._later is None or self._later.done():
+            self._later = asyncio.create_task(self._flush_later())
+
+    async def _flush_later(self) -> None:
+        await asyncio.sleep(_LOG_EVERY_SECONDS)
         await self.flush()
+
+    async def _drop_later(self) -> None:
+        """Cancel a waiting save, or let one that is writing finish."""
+        task, self._later = self._later, None
+        if task is None or task.done():
+            return
+        if self._lock.locked():
+            await task
+            return
+        task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await task
 
     async def _write(self, *, active_run: dict | None, run_events: list | None) -> None:
         raise NotImplementedError
 
     async def flush(self) -> None:
-        events = [dict(frame) for frame in self.run.events]
-        try:
-            await self._write(active_run=self._active(), run_events=events)
-        except Exception:
-            logger.exception("agent run log flush failed")
-            return
-        self._last = time.monotonic()
-        self._dirty = 0
+        async with self._lock:
+            events = [dict(frame) for frame in self.run.events]
+            try:
+                await self._write(active_run=self._active(), run_events=events)
+            except Exception:
+                logger.exception("agent run log flush failed")
 
     async def clear(self) -> None:
+        await self._drop_later()
         try:
             await self._write(active_run=None, run_events=None)
         except Exception:

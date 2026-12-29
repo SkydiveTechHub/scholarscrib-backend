@@ -282,13 +282,13 @@ async def test_prepare_raises_when_existing_thread_is_running(monkeypatch):
 # ---------------------------------------------------------------------------
 
 
-def test_start_new_thread_run_creates_fresh_thread(monkeypatch):
+async def test_start_new_thread_run_creates_fresh_thread(monkeypatch):
     """Without existing_thread_id, _produce_tutor_run is called with create=body."""
     import app.ai.tutor.service as svc
 
     captured: dict = {}
 
-    def fake_produce(run, user_id, thread_id, content, *, create=None):
+    def fake_produce(run, user_id, thread_id, content, *, create=None, context=None):
         captured["thread_id"] = thread_id
         captured["create"] = create
         return asyncio.sleep(0)
@@ -302,19 +302,19 @@ def test_start_new_thread_run_creates_fresh_thread(monkeypatch):
     monkeypatch.setattr(svc, "_spawn", fake_spawn)
 
     body = _make_body()
-    start_new_thread_run(body, "user-1")
+    await start_new_thread_run(body, "user-1")
 
     assert captured["thread_id"] is None  # new thread, no id yet
     assert captured["create"] is body
 
 
-def test_start_new_thread_run_attaches_to_existing_thread(monkeypatch):
+async def test_start_new_thread_run_attaches_to_existing_thread(monkeypatch):
     """With existing_thread_id, create=None so the task resumes the existing thread."""
     import app.ai.tutor.service as svc
 
     captured: dict = {}
 
-    def fake_produce(run, user_id, thread_id, content, *, create=None):
+    def fake_produce(run, user_id, thread_id, content, *, create=None, context=None):
         captured["thread_id"] = thread_id
         captured["create"] = create
         return asyncio.sleep(0)
@@ -327,8 +327,11 @@ def test_start_new_thread_run_attaches_to_existing_thread(monkeypatch):
     monkeypatch.setattr(svc, "_spawn", fake_spawn)
 
     body = _make_body()
-    start_new_thread_run(body, "user-1", existing_thread_id="thread-existing")
+    claim = AsyncMock()
+    monkeypatch.setattr(svc, "claim_thread", claim)
+    await start_new_thread_run(body, "user-1", existing_thread_id="thread-existing")
 
+    claim.assert_awaited_once()
     assert captured["thread_id"] == "thread-existing"
     assert captured["create"] is None  # must NOT create a new thread
 

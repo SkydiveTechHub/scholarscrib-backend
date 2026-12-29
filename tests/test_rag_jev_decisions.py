@@ -15,7 +15,6 @@ from app.ai.tutor.graph import (
     classify_intent_node,
     grade_documents_node,
     ground_answer_node,
-    remember_node,
     rerank_node,
 )
 
@@ -82,7 +81,10 @@ async def test_intent_choice_maps_to_route(mock_classifier):
 @pytest.mark.asyncio
 async def test_intent_low_confidence_falls_back_to_llm(mock_classifier, monkeypatch):
     mock_classifier.ainvoke.return_value = _choice_response("chitchat", 0.4)
-    monkeypatch.setattr("app.ai.tutor.graph._llm_intent_route", lambda _q: "rag")
+    monkeypatch.setattr(
+        "app.ai.tutor.graph._llm_intent_route",
+        AsyncMock(return_value=("rag", "Newton second law applications")),
+    )
     out = await classify_intent_node(
         {
             "messages": [],
@@ -201,30 +203,6 @@ async def test_groundedness_drops_citations_not_answer(mock_classifier):
     assert "messages" not in out
     assert out["citations"] == []
     assert out["decision_meta"]["noul"] == 0.2
-
-
-@pytest.mark.asyncio
-async def test_remember_skipped_when_noul_low(mock_classifier, monkeypatch):
-    mock_classifier.ainvoke.return_value = _noul_response({"remember": 0.1})
-    store = MagicMock()
-    store.aput = AsyncMock()
-    monkeypatch.setattr(
-        "app.ai.tutor.graph.get_memory_store",
-        lambda: store,
-    )
-    grader = MagicMock()
-    monkeypatch.setattr("app.ai.tutor.graph.get_grader_model", lambda: grader)
-    out = await remember_node(
-        {
-            "user_id": "user-1",
-            "route": "rag",
-            "question": "Explain osmosis",
-            "messages": [AIMessage(content="Osmosis is diffusion of water.")],
-        }
-    )
-    assert out["decision_meta"]["source"] == "jev"
-    grader.invoke.assert_not_called()
-    store.aput.assert_not_called()
 
 
 @pytest.mark.asyncio

@@ -128,7 +128,7 @@ def test_classify_and_domain_picker_skip_the_model_when_the_wording_is_clear():
     assert classify_route("Please delete this student") == "work"
     assert pick_domains("Please delete this student") == ["students"]
     assert route_after_classify({"route": "chitchat"}) == "chitchat"
-    assert route_after_classify({"route": "work"}) == "pick_domain"
+    assert route_after_classify({"route": "work"}) == "action_agent"
     assert "questions" in pick_domains("reindex the questions")
     assert "rag" in pick_domains("reindex the questions")
 
@@ -194,7 +194,7 @@ class _Scripted:
         self.bound = [tool.name for tool in tools]
         return self
 
-    def invoke(self, messages):
+    async def ainvoke(self, messages, **_kwargs):
         self._n += 1
         if self._n == 1:
             return AIMessage(content="", tool_calls=self.calls)
@@ -202,7 +202,7 @@ class _Scripted:
 
 
 def _ctx(*, owner: bool) -> AdminToolContext:
-    return AdminToolContext(session=object(), admin_id="admin-1", is_owner=owner)
+    return AdminToolContext(session=AsyncMock(), admin_id="admin-1", is_owner=owner)
 
 
 async def test_read_tool_runs_and_does_not_interrupt(monkeypatch):

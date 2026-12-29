@@ -5,24 +5,24 @@ from __future__ import annotations
 from datetime import UTC, datetime
 from typing import Any
 
+from app.ai.core.provenance import describe
+
 _STATUS_NODES = frozenset(
     {
         "classify_intent",
         "chitchat",
         "sql_agent",
         "load_memory",
-        "summarize",
         "retrieve",
         "grade_documents",
         "rewrite_question",
         "rerank",
         "generate_answer",
         "ground_answer",
-        "remember",
-        "pick_domain",
         "action_agent",
         "action_tools",
         "inspect_action_tools",
+        "complete_card",
         "await_action_approval",
         "execute_action",
         "action_outcome",
@@ -31,6 +31,8 @@ _STATUS_NODES = frozenset(
 
 _TOOL_SUMMARIES = {
     "grade_documents": "Checking lesson notes…",
+    "remember": "Checking what I can remember…",
+    "list_memories": "Checking what I remember…",
     "get_study_plan": "Looking at your study plan…",
     "list_subjects": "Checking subjects…",
     "get_dashboard_summary": "Checking your dashboard…",
@@ -59,6 +61,14 @@ def tool_summary(name: str) -> str:
     return _TOOL_SUMMARIES.get(name, "Working on that…")
 
 
+def tool_step(item: dict) -> dict:
+    """One tool as the client and the saved message have it."""
+    step = {key: item.get(key) for key in ("id", "name", "phase", "summary")}
+    if isinstance(item.get("source"), dict):
+        step["source"] = item["source"]
+    return step
+
+
 class ToolTracker:
     """Pair each running tool with a later done or failed event."""
 
@@ -79,17 +89,19 @@ class ToolTracker:
         self.records.append(payload)
         return dict(payload)
 
-    def finish(self, key: str, phase: str) -> dict | None:
+    def finish(self, key: str, phase: str, source: dict | None = None) -> dict | None:
+        """Close a tool. ``source`` says what it read (see ``provenance``)."""
         payload = self._open.pop(key, None)
         if payload is None:
             return None
         payload["phase"] = phase
-        return {
-            "id": payload["id"],
-            "name": payload["name"],
-            "phase": phase,
-            "summary": payload["summary"],
-        }
+        if source:
+            payload["source"] = source
+        return tool_step(payload)
+
+    def snapshot(self) -> list[dict]:
+        """What to store on the finished message."""
+        return [tool_step(item) for item in self.records]
 
     def close_remaining(self, phase: str) -> list[dict]:
         closed: list[dict] = []
@@ -116,7 +128,8 @@ def _status_end(name: str, output: Any) -> dict | None:
 
 
 def interpret_graph_event(event: Any, tools: ToolTracker) -> list[tuple[str, dict]]:
-    """SSE pairs for one graph callback. Tool inputs and outputs are dropped."""
+    """SSE pairs for one graph callback. Of a tool's input and output, only the
+    readable source line leaves the server."""
     kind = event.get("event")
     name = str(event.get("name") or "")
     key = str(event.get("run_id") or name)
@@ -133,6 +146,9 @@ def interpret_graph_event(event: Any, tools: ToolTracker) -> list[tuple[str, dic
             closed = tools.finish(f"node:{key}", "done")
             if closed:
                 frames.append(("tool", closed))
+        if name == "action_tools":
+            # A lookup cut off by its time limit sends no end event of its own.
+            frames.extend(("tool", frame) for frame in tools.close_remaining("failed"))
     elif kind == "on_chain_error" and name in _NODE_TOOLS:
         closed = tools.finish(f"node:{key}", "failed")
         if closed:
@@ -140,7 +156,9 @@ def interpret_graph_event(event: Any, tools: ToolTracker) -> list[tuple[str, dic
     elif kind == "on_tool_start":
         frames.append(("tool", tools.start(f"tool:{key}", name or "tool")))
     elif kind == "on_tool_end":
-        closed = tools.finish(f"tool:{key}", "done")
+        data = event.get("data") or {}
+        source = describe(name, data.get("input"), data.get("output"))
+        closed = tools.finish(f"tool:{key}", "done", source)
         if closed:
             frames.append(("tool", closed))
     elif kind == "on_tool_error":
@@ -204,19 +222,9 @@ def partial_from_events(frames: list) -> tuple[str, list]:
             if isinstance(data.get("tools"), list):
                 for item in data["tools"]:
                     if isinstance(item, dict) and item.get("id"):
-                        tools[str(item["id"])] = {
-                            "id": item.get("id"),
-                            "name": item.get("name"),
-                            "phase": item.get("phase"),
-                            "summary": item.get("summary"),
-                        }
+                        tools[str(item["id"])] = tool_step(item)
         elif event == "tool" and data.get("id"):
-            tools[str(data["id"])] = {
-                "id": data.get("id"),
-                "name": data.get("name"),
-                "phase": data.get("phase"),
-                "summary": data.get("summary"),
-            }
+            tools[str(data["id"])] = tool_step(data)
     content = final if final is not None else "".join(text_parts).strip()
     return content, list(tools.values())
 

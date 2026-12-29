@@ -154,7 +154,9 @@ INTENT_CRITERIA = {
     "action": (
         "The student wants to view or change their study plan, today's "
         "sessions, dashboard, performance, or topic standings "
-        "(strong / weak topics) — not a content explanation."
+        "(strong / weak topics), or tells Astra something lasting about how "
+        "they learn or their goals, or asks what Astra remembers — not a "
+        "content explanation."
     ),
 }
 
@@ -323,28 +325,3 @@ async def decide_groundedness(
     if noul is None:
         return None, None, meta
     return noul >= settings.jev_grade_noul_threshold, noul, meta
-
-
-async def decide_worth_remembering(
-    question: str, answer: str
-) -> tuple[bool | None, float | None, dict[str, Any]]:
-    """Is there a durable study preference/fact worth storing?"""
-    state = build_decision_state(question, answer=answer)
-    noul, _ = await decide_noul(
-        state,
-        question_id="remember",
-        instructions=(
-            "Is there a durable study preference or lasting fact about the "
-            "student worth storing for future tutoring sessions? "
-            "Yes for preferences, goals, weak topics, or personal study facts. "
-            "No for one-off content questions or greetings."
-        ),
-    )
-    meta = _trace_entry(
-        "remember",
-        source="jev" if noul is not None else "fallback",
-        noul=noul,
-    )
-    if noul is None:
-        return None, None, meta
-    return noul >= settings.jev_confidence_threshold, noul, meta

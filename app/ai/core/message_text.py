@@ -7,6 +7,9 @@ from typing import Any
 
 from langchain_core.messages import AIMessage, BaseMessage, HumanMessage
 
+# Where a question keeps context the student did not type (their wrong answer).
+NOTE_KEY = "astra_note"
+
 _THINKING_BLOCK_TYPES = frozenset(
     {"thinking", "reasoning", "redacted_thinking", "reasoning_content"}
 )
@@ -57,6 +60,16 @@ def _block_visible_text(block: Any) -> str:
     return ""
 
 
+def with_note(message: HumanMessage) -> HumanMessage:
+    """The question as the model reads it: its note first, then the text."""
+    note = message.additional_kwargs.get(NOTE_KEY)
+    if not note or not isinstance(message.content, str):
+        return message
+    return HumanMessage(
+        content=f"<context>\n{note}\n</context>\n\n{message.content}", id=message.id
+    )
+
+
 def dialogue_without_tool_calls(
     messages: list[BaseMessage], *, limit: int | None = None
 ) -> list[BaseMessage]:
@@ -68,7 +81,7 @@ def dialogue_without_tool_calls(
     cleaned: list[BaseMessage] = []
     for message in messages:
         if isinstance(message, HumanMessage):
-            cleaned.append(message)
+            cleaned.append(with_note(message))
             continue
         if not isinstance(message, AIMessage):
             continue

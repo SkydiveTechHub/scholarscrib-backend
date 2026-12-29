@@ -8,10 +8,9 @@ from typing import Any, Literal
 from langchain_core.tools import StructuredTool
 from pydantic import BaseModel, Field
 
+from app.ai.core.results import SHOWING, error_payload, showing
 from app.ai.tutor.tools.context import get_tool_context
 from app.ai.tutor.tools.registry import ToolSpec, register_tool
-from app.core.errors import ApiError
-from app.core.logger import logger
 from app.services.catalogue import ListSubjectsService
 from app.services.learning import GetTopicStandingsService
 from app.services.pages import GetDashboardService, GetPerformanceService
@@ -22,17 +21,19 @@ def _json(payload: Any) -> str:
     return json.dumps(payload, default=str)
 
 
-def _error(exc: Exception) -> str:
-    if isinstance(exc, ApiError):
-        return _json({"ok": False, "error": str(exc)})
-    logger.exception("tutor read tool failed")
-    return _json({"ok": False, "error": "Could not load that right now."})
+def _part(rows: list, limit: int, key: str) -> dict[str, Any]:
+    """The first ``limit`` rows under ``key``, saying so when there are more."""
+    part: dict[str, Any] = {key: rows[:limit]}
+    if len(rows) > limit:
+        part[SHOWING] = {key: showing(limit, len(rows))}
+    return part
 
 
 def _compact_plan(page: dict) -> dict:
     plan = page.get("plan") or None
     today = page.get("today")
     items: list[dict] = []
+    planned = 0
     settings: dict | None = None
     if isinstance(plan, dict):
         settings = {
@@ -61,6 +62,7 @@ def _compact_plan(page: dict) -> dict:
             if isinstance(plan.get("scope"), dict)
             else None,
         }
+        planned = len(plan.get("items") or [])
         for item in plan.get("items") or []:
             if not isinstance(item, dict):
                 continue
@@ -89,8 +91,20 @@ def _compact_plan(page: dict) -> dict:
         "today": today,
         "classLevel": page.get("classLevel"),
         "currentTerm": page.get("currentTerm"),
-        "subjects": subjects[:30],
-        "plan": None if settings is None else {**settings, "upcomingItems": items},
+        **_part(subjects, 30, "subjects"),
+        "plan": (
+            None
+            if settings is None
+            else {
+                **settings,
+                "upcomingItems": items,
+                **(
+                    {SHOWING: {"upcomingItems": showing(len(items), planned)}}
+                    if planned > len(items)
+                    else {}
+                ),
+            }
+        ),
     }
 
 
@@ -114,7 +128,7 @@ async def _get_study_plan() -> str:
             ctx.session, ctx.user_id, ctx.class_level, ctx.track
         ).process()
     except Exception as exc:  # noqa: BLE001
-        return _error(exc)
+        return error_payload(exc)
     return _json(_compact_plan(page))
 
 
@@ -123,7 +137,7 @@ async def _list_subjects() -> str:
     try:
         rows = await ListSubjectsService(ctx.session).process()
     except Exception as exc:  # noqa: BLE001
-        return _error(exc)
+        return error_payload(exc)
     compact = [
         {
             "id": row.get("id"),
@@ -144,7 +158,7 @@ async def _dashboard() -> str:
             ctx.session, ctx.user_id, ctx.first_name, ctx.tier, ctx.class_level
         ).process()
     except Exception as exc:  # noqa: BLE001
-        return _error(exc)
+        return error_payload(exc)
     today = data.get("todayItems") or []
     return _json(
         {
@@ -152,7 +166,7 @@ async def _dashboard() -> str:
             "streak": data.get("streak"),
             "attemptTotal": data.get("attemptTotal"),
             "accuracy": data.get("accuracy"),
-            "todayItems": today[:8] if isinstance(today, list) else [],
+            **_part(today if isinstance(today, list) else [], 8, "todayItems"),
         }
     )
 
@@ -164,7 +178,7 @@ async def _performance() -> str:
             ctx.session, ctx.user_id, ctx.tier, 1, None, ctx.track
         ).process()
     except Exception as exc:  # noqa: BLE001
-        return _error(exc)
+        return error_payload(exc)
     subjects = []
     for row in data.get("subjects") or []:
         if not isinstance(row, dict):
@@ -180,7 +194,7 @@ async def _performance() -> str:
     return _json(
         {
             "attemptTotal": data.get("attemptTotal"),
-            "subjects": subjects[:12],
+            **_part(subjects, 12, "subjects"),
         }
     )
 
@@ -200,7 +214,7 @@ async def _topic_standings(
             limit=limit,
         ).process()
     except Exception as exc:  # noqa: BLE001
-        return _error(exc)
+        return error_payload(exc)
     topics = []
     for row in data.get("topics") or []:
         if not isinstance(row, dict):
@@ -216,7 +230,18 @@ async def _topic_standings(
                 "observations": row.get("observations"),
             }
         )
-    return _json({"status": data.get("status"), "topics": topics})
+    total = data.get("total") or len(topics)
+    return _json(
+        {
+            "status": data.get("status"),
+            "topics": topics,
+            **(
+                {SHOWING: {"topics": showing(len(topics), total)}}
+                if total > len(topics)
+                else {}
+            ),
+        }
+    )
 
 
 def _noop_summary(_: dict) -> str:

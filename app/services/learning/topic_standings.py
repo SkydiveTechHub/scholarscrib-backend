@@ -106,4 +106,8 @@ class GetTopicStandingsService:
 
         reverse = self.status == STANDING_STRONG
         rows.sort(key=lambda row: row["mastery"], reverse=reverse)
-        return {"topics": rows[: self.limit], "status": self.status}
+        return {
+            "topics": rows[: self.limit],
+            "status": self.status,
+            "total": len(rows),
+        }

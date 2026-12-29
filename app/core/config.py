@@ -101,6 +101,13 @@ class Settings(BaseSettings):
     ai_center_astra_a2ui_enabled: bool = True
     llm_model: str = "openai:gpt-4.1-mini"
     llm_grader_model: str | None = None
+    # Seconds one model call may take, and how often a failed one is retried.
+    llm_timeout_seconds: float = 60
+    llm_grader_timeout_seconds: float = 20
+    llm_max_retries: int = 2
+    # Reasoning effort, for models that support it. Blank uses their default.
+    llm_effort: str | None = None
+    llm_grader_effort: str | None = None
     embedding_model: str = "openai:text-embedding-3-small"
     reranker_model: str | None = None
     zilliz_uri: str | None = None
@@ -117,8 +124,11 @@ class Settings(BaseSettings):
     rag_retrieve_k: int = 8
     rag_rerank_k: int = 4
     rag_max_rewrite_loops: int = 2
-    rag_summarize_after_messages: int = 12
-    rag_keep_recent_messages: int = 6
+    # Older turns are summarised once the chat the model reads passes this size.
+    # Longest a single Astra reply may take.
+    astra_run_timeout_seconds: float = 120
+    astra_compact_after_tokens: int = 4000
+    astra_history_max_tokens: int = 16000
     # TypeSafe Jev decision model (routing / yes-no / grading)
     typesafe_api_key: str | None = None
     typesafe_base_url: str | None = None

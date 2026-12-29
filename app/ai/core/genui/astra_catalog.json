@@ -227,7 +227,7 @@
     },
     "ActionProposal": {
       "type": "object",
-      "description": "SERVER ONLY. A pending change the student must approve before Astra runs it. After the decision the server updates it in place with status, outcome and an optional link.",
+      "description": "SERVER ONLY. A pending change the student must approve before Astra runs it. After the decision the server updates it in place with status, outcome and an optional link. With several changes, steps lists them in order, each with how it ended.",
       "properties": {
         "component": {
           "const": "ActionProposal"
@@ -262,6 +262,62 @@
           "type": "string",
           "maxLength": 120,
           "pattern": "^/[^/]"
+        },
+        "note": {
+          "type": "string",
+          "maxLength": 400
+        },
+        "steps": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 10,
+          "items": {
+            "type": "object",
+            "properties": {
+              "summary": {
+                "type": "string",
+                "maxLength": 2000
+              },
+              "destructive": {
+                "type": "boolean"
+              },
+              "details": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "properties": {
+                    "label": {
+                      "type": "string"
+                    },
+                    "value": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "label",
+                    "value"
+                  ],
+                  "additionalProperties": false
+                }
+              },
+              "status": {
+                "type": "string",
+                "enum": [
+                  "done",
+                  "failed",
+                  "not_run"
+                ]
+              },
+              "outcome": {
+                "type": "string",
+                "maxLength": 400
+              }
+            },
+            "required": [
+              "summary"
+            ],
+            "additionalProperties": false
+          }
         }
       },
       "required": [

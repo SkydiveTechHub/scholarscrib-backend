@@ -7,43 +7,42 @@ helpers so interrupt + resume behave the same.
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from typing import Any
 
-from langchain_core.messages import AIMessage, ToolMessage
 from langgraph.prebuilt import tools_condition
 from langgraph.types import interrupt
 
-from app.ai.core.hitl import decode_proposal
-from app.core.ids import cuid
+from app.ai.core.action.steps import pending_change
+
+
+def inspector(
+    is_change: Callable[[str], bool],
+) -> Callable[[dict[str, Any]], dict[str, Any]]:
+    """The inspect node for a product. ``is_change`` tells its changing tools
+    from its lookups, so the card can admit a change that could not be prepared."""
+
+    def inspect(state: dict[str, Any]) -> dict[str, Any]:
+        found = pending_change(state.get("messages") or [], is_change)
+        return {"pending_action": found}
+
+    return inspect
 
 
 def inspect_action_tools(state: dict[str, Any]) -> dict[str, Any]:
-    """Scan recent tool messages for an encoded proposal and park it as pending."""
-    pending: dict[str, Any] | None = None
-    for message in reversed(state.get("messages") or []):
-        if isinstance(message, AIMessage):
-            break
-        if not isinstance(message, ToolMessage):
-            continue
-        content = message.content
-        text = content if isinstance(content, str) else str(content)
-        proposal = decode_proposal(text)
-        if proposal is None:
-            continue
-        pending = {**proposal, "actionId": proposal.get("actionId") or cuid()}
-        break
-    return {"pending_action": pending}
+    """Park every change the last round of tools proposed as one pending card."""
+    return {"pending_action": pending_change(state.get("messages") or [])}
 
 
 def route_after_action_agent(state: dict[str, Any]) -> str:
     if tools_condition(state) == "tools":
         return "action_tools"
-    return "action_outcome"
+    return "check_figures"
 
 
 def route_after_inspect(state: dict[str, Any]) -> str:
     if state.get("pending_action"):
-        return "await_action_approval"
+        return "complete_card"
     return "action_agent"
 
 

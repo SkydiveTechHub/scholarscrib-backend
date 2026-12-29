@@ -28,7 +28,11 @@ class AdminRunLog(RunLog):
         async with async_session() as session:
             await session.execute(
                 update(AdminChatThread)
-                .where(AdminChatThread.id == self.thread_id)
+                .where(
+                    AdminChatThread.id == self.thread_id,
+                    # The chat may have been claimed by a newer run.
+                    AdminChatThread.active_run["runId"].astext == self.run.run_id,
+                )
                 .values(active_run=active_run, run_events=run_events)
             )
             await session.commit()

@@ -89,7 +89,9 @@ def fields_for(tool: str, args: dict) -> list[dict] | None:
 
 
 def public_proposal(pending: dict[str, Any], checkpoint_id: str | None) -> dict:
-    return _public_proposal(pending, checkpoint_id, fields_for=fields_for)
+    return _public_proposal(
+        pending, checkpoint_id, fields_for=fields_for, show_args=True
+    )
 
 
 def resolve_resume_args(pending: dict[str, Any], args: dict | None) -> dict:

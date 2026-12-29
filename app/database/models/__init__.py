@@ -8,6 +8,7 @@ from app.database.models.assessment import (
     AssessmentQuestion,
     QuestionResponse,
 )
+from app.database.models.astra_run import AstraRun
 from app.database.models.billing import EmailOutbox, PaystackEvent, Subscription
 from app.database.models.billing_catalog import (
     BillingFeature,
@@ -103,8 +104,11 @@ from app.database.models.provider import (
     ProviderState,
 )
 from app.database.models.question import Question
+from app.database.models.tutor_memory import TutorMemory
 
 __all__ = [
+    "AstraRun",
+    "TutorMemory",
     "AcademicTerm",
     "Account",
     "Achievement",

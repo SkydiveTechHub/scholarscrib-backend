@@ -32,6 +32,11 @@ def tool_spec(name: str) -> ToolSpec | None:
     return _SPECS.get(name)
 
 
+def is_change(name: str) -> bool:
+    spec = _SPECS.get(name)
+    return spec is not None and spec.mutating
+
+
 def action_tools() -> list[BaseTool]:
     return [spec.tool for spec in _SPECS.values()]
 

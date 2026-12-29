@@ -1,6 +1,7 @@
-"""Tutor tools: reads run immediately; study-plan writes wait for approval."""
+"""Tutor tools: reads run immediately; writes wait for approval."""
 
 from app.ai.tutor.tools.material import register_material_tools
+from app.ai.tutor.tools.memory import register_memory_tools
 from app.ai.tutor.tools.quiz import register_quiz_tools
 from app.ai.tutor.tools.reads import register_read_tools
 from app.ai.tutor.tools.registry import action_tools
@@ -20,6 +21,7 @@ def ensure_tools() -> None:
         register_material_tools()
         register_quiz_tools()
     register_study_plan_tools()
+    register_memory_tools()
     _ready = True
 
 

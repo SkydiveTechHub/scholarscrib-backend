@@ -8,13 +8,13 @@ from typing import Any, cast
 from langchain_core.tools import StructuredTool
 from pydantic import BaseModel, Field, ValidationError, create_model
 
-from app.ai.center_astra.compact import dumps, error_payload
 from app.ai.center_astra.context import CenterAstraContext, get_center_astra_context
 from app.ai.center_astra.tools.registry import (
     CenterAstraToolSpec,
     register_center_astra_tool,
 )
 from app.ai.core.hitl import encode_proposal
+from app.ai.core.results import dumps, error_payload
 
 
 class EmptyArgs(BaseModel):
@@ -88,8 +88,7 @@ def register_mutation[ArgsT: BaseModel](
         try:
             parsed = schema.model_validate(kwargs)
         except ValidationError as exc:
-            message = exc.errors()[0].get("msg", "Invalid arguments")
-            return dumps({"ok": False, "error": message})
+            return error_payload(exc)
         payload = parsed.model_dump(mode="json")
         summary = payload.pop("summary")
         return encode_proposal(
