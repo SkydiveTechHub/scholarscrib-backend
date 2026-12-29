@@ -6,9 +6,12 @@ owns the public SSE shape and merge/validate of client edits.
 
 from __future__ import annotations
 
+import json
+import re
 from collections.abc import Callable
 from typing import Any
 
+from app.ai.core.action.steps import steps_of
 from app.core.errors import ApiError
 
 # key, label, type, required, max_length
@@ -45,11 +48,57 @@ def fields_from_map(
     return fields or None
 
 
+def _plain_args(args: dict) -> list[tuple[str, Any]]:
+    """Arguments under readable names. An id means nothing to a reader: the
+    summary names the record, and a list of ids becomes how many there are."""
+    named: list[tuple[str, Any]] = []
+    for key, value in args.items():
+        words = re.sub(r"(?<=[a-z0-9])(?=[A-Z])", " ", str(key)).lower().split()
+        if words[-1:] == ["id"]:
+            continue
+        if words[-1:] == ["ids"]:
+            if isinstance(value, list) and value:
+                kind = " ".join(words[:-1]) or "record"
+                named.append((f"Number of {kind}s", len(value)))
+            continue
+        named.append((" ".join(words).capitalize(), value))
+    return named
+
+
+def step_details(
+    args: dict, fields: list[dict] | None, *, show_args: bool
+) -> list[dict[str, str]]:
+    """What one of several changes will write, since its card has no inputs.
+
+    The same as a card for that change alone would show: its fields, or for the
+    consoles every argument but raw ids when it has none.
+    """
+    if fields:
+        named = [(str(f["label"]), args.get(f["key"])) for f in fields]
+    elif show_args:
+        named = _plain_args(args)
+    else:
+        return []
+    details: list[dict[str, str]] = []
+    for label, value in named:
+        if value is None or value == "" or value == []:
+            continue
+        if isinstance(value, bool):
+            text = "Yes" if value else "No"
+        elif isinstance(value, str):
+            text = value
+        else:
+            text = json.dumps(value, ensure_ascii=False, default=str)
+        details.append({"label": label, "value": text})
+    return details
+
+
 def public_proposal(
     pending: dict[str, Any],
     checkpoint_id: str | None,
     *,
     fields_for: Callable[[str, dict], list[dict] | None] | None = None,
+    show_args: bool = False,
 ) -> dict:
     """SSE / API shape for an approval card. ``status`` starts as pending."""
     raw_args = pending.get("args")
@@ -70,7 +119,31 @@ def public_proposal(
     }
     if fields:
         payload["fields"] = fields
+    steps = steps_of(pending)
+    if steps:
+        payload["steps"] = [_public_step(step, fields_for, show_args) for step in steps]
+        if pending.get("note"):
+            payload["note"] = pending["note"]
     return payload
+
+
+def _public_step(
+    step: dict[str, Any],
+    fields_for: Callable[[str, dict], list[dict] | None] | None,
+    show_args: bool,
+) -> dict[str, Any]:
+    raw = step.get("args")
+    args: dict[str, Any] = raw if isinstance(raw, dict) else {}
+    fields = step.get("fields")
+    if not isinstance(fields, list):
+        fields = fields_for(str(step.get("tool") or ""), args) if fields_for else None
+    details = step_details(args, fields, show_args=show_args)
+    return {
+        "tool": step.get("tool"),
+        "summary": step.get("summary") or "Please confirm this change.",
+        "destructive": bool(step.get("destructive")),
+        **({"details": details} if details else {}),
+    }
 
 
 def check_field(field: dict, value: Any) -> None:
@@ -143,6 +216,17 @@ def resume_command(
     """Command passed to the interrupted graph. Rejection drops ``args``."""
     if not approved:
         return {"approved": False}
+    steps = steps_of(pending)
+    if steps:
+        # The steps are approved as they are shown.
+        if args:
+            raise ApiError(400, "Invalid action payload")
+        if not require_args_on_approve:
+            return {"approved": True}
+        return {
+            "approved": True,
+            "steps": [resolve_args(step, None) for step in steps],
+        }
     if args is None and not require_args_on_approve:
         return {"approved": True}
     return {"approved": True, "args": resolve_args(pending, args)}

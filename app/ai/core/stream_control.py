@@ -6,8 +6,8 @@ on another worker can still interrupt the stream.
 
 from __future__ import annotations
 
+import asyncio
 import threading
-import time
 
 import httpx
 
@@ -16,12 +16,11 @@ from app.core.config import settings
 _TTL_ACTIVE = 15 * 60
 _TTL_CANCEL = 2 * 60
 _REDIS_TIMEOUT = 0.8
-_REDIS_CHECK_EVERY = 0.35
+_REDIS_CHECK_EVERY = 0.5
 
 _lock = threading.Lock()
 _active: dict[str, str] = {}  # thread_id -> stream_id
 _cancelled: set[str] = set()  # "thread_id:stream_id" or "thread_id:*"
-_last_remote_check: dict[str, float] = {}
 
 
 def _active_key(thread_id: str) -> str:
@@ -55,8 +54,6 @@ def begin_stream(thread_id: str, stream_id: str) -> None:
         _active[thread_id] = stream_id
         _cancelled.discard(f"{thread_id}:*")
         _cancelled.discard(f"{thread_id}:{stream_id}")
-    _redis_cmd("SET", _active_key(thread_id), stream_id, "EX", _TTL_ACTIVE)
-    _redis_cmd("DEL", _cancel_key(thread_id))
 
 
 def end_stream(thread_id: str, stream_id: str) -> None:
@@ -65,10 +62,41 @@ def end_stream(thread_id: str, stream_id: str) -> None:
             _active.pop(thread_id, None)
         _cancelled.discard(f"{thread_id}:{stream_id}")
         _cancelled.discard(f"{thread_id}:*")
-        _last_remote_check.pop(f"{thread_id}:{stream_id}", None)
+
+
+async def watch_for_stop(thread_id: str, stream_id: str) -> None:
+    """Listen for a stop pressed on another worker until cancelled.
+
+    Runs beside the reply and off the event loop, so checking never delays it.
+    """
+    if not (settings.upstash_redis_rest_url and settings.upstash_redis_rest_token):
+        return
+    try:
+        await asyncio.to_thread(_announce, thread_id, stream_id)
+        while not should_stop(thread_id, stream_id):
+            await asyncio.sleep(_REDIS_CHECK_EVERY)
+            flag = await asyncio.to_thread(_redis_cmd, "GET", _cancel_key(thread_id))
+            if flag is not None and str(flag) in ("*", stream_id):
+                with _lock:
+                    _cancelled.add(f"{thread_id}:{stream_id}")
+    finally:
+        # Not awaited: the reply is already finished.
+        asyncio.get_running_loop().run_in_executor(
+            None, _withdraw, thread_id, stream_id
+        )
+
+
+def _announce(thread_id: str, stream_id: str) -> None:
+    _redis_cmd("SET", _active_key(thread_id), stream_id, "EX", _TTL_ACTIVE)
+    _redis_cmd("DEL", _cancel_key(thread_id))
+
+
+def _withdraw(thread_id: str, stream_id: str) -> None:
     current = _redis_cmd("GET", _active_key(thread_id))
-    if current is None or str(current) == stream_id:
-        _redis_cmd("DEL", _active_key(thread_id))
+    if current is not None and str(current) != stream_id:
+        # A newer reply in this chat owns both keys now.
+        return
+    _redis_cmd("DEL", _active_key(thread_id))
     _redis_cmd("DEL", _cancel_key(thread_id))
 
 
@@ -105,29 +133,14 @@ def request_stop(thread_id: str, stream_id: str | None = None) -> dict:
 
 
 def should_stop(thread_id: str, stream_id: str) -> bool:
-    token = f"{thread_id}:{stream_id}"
+    """Whether a stop was asked for. Never leaves the process."""
     with _lock:
-        if token in _cancelled or f"{thread_id}:*" in _cancelled:
-            return True
-        last = _last_remote_check.get(token, 0.0)
-    now = time.monotonic()
-    if now - last < _REDIS_CHECK_EVERY:
-        return False
-    with _lock:
-        _last_remote_check[token] = now
-    flag = _redis_cmd("GET", _cancel_key(thread_id))
-    if flag is None:
-        return False
-    value = str(flag)
-    if value in ("*", stream_id):
-        with _lock:
-            _cancelled.add(token)
-        return True
-    return False
+        return (
+            f"{thread_id}:{stream_id}" in _cancelled or f"{thread_id}:*" in _cancelled
+        )
 
 
 def reset_for_tests() -> None:
     with _lock:
         _active.clear()
         _cancelled.clear()
-        _last_remote_check.clear()

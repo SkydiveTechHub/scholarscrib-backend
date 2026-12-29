@@ -943,6 +943,19 @@ class TutorThreadOut(ApiOut):
     assistantMessage: TutorMessageOut | None = None
 
 
+class TutorMemoryOut(ApiOut):
+    id: str
+    kind: str
+    text: str
+    expiresAt: datetime
+    lastUsedAt: datetime | None = None
+    createdAt: datetime | None = None
+
+
+class TutorMemoriesOut(ApiOut):
+    memories: list[TutorMemoryOut]
+
+
 class TutorThreadsOut(ApiOut):
     threads: list[TutorThreadOut]
 

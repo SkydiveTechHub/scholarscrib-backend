@@ -8,7 +8,6 @@ from langchain_core.messages import HumanMessage
 from langchain_core.runnables import RunnableConfig
 
 from app.ai.core.checkpointer import get_checkpointer
-from app.ai.core.memory import get_memory_store
 from app.ai.tutor.graph import get_tutor_graph
 from app.ai.tutor.tracing import with_tutor_trace
 from app.core.errors import ApiError
@@ -37,8 +36,7 @@ async def list_checkpoints(thread_id: str, *, limit: int = 30) -> list[dict]:
     checkpointer = get_checkpointer()
     if checkpointer is None:
         raise ApiError(503, "Checkpointer is not available")
-    store = get_memory_store()
-    graph = get_tutor_graph(checkpointer=checkpointer, store=store)
+    graph = get_tutor_graph(checkpointer=checkpointer)
     config = _config(thread_id)
     history = []
     async for snapshot in graph.aget_state_history(config):
@@ -69,8 +67,7 @@ async def replay_from_checkpoint(
     checkpointer = get_checkpointer()
     if checkpointer is None:
         raise ApiError(503, "Checkpointer is not available")
-    store = get_memory_store()
-    graph = get_tutor_graph(checkpointer=checkpointer, store=store)
+    graph = get_tutor_graph(checkpointer=checkpointer)
     config = _config(thread_id, checkpoint_id)
     result = await graph.ainvoke(
         None,
@@ -95,8 +92,7 @@ async def fork_from_checkpoint(
     checkpointer = get_checkpointer()
     if checkpointer is None:
         raise ApiError(503, "Checkpointer is not available")
-    store = get_memory_store()
-    graph = get_tutor_graph(checkpointer=checkpointer, store=store)
+    graph = get_tutor_graph(checkpointer=checkpointer)
     config = _config(thread_id, checkpoint_id)
     update: dict[str, Any] = {}
     if question:

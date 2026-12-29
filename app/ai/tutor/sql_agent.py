@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import re
 from typing import Annotated, Any, TypedDict
 
@@ -83,7 +84,10 @@ def _build_tools():
         return db.get_table_info_no_throw(names)
 
     def run_select(query: str) -> str:
-        safe = _assert_read_only(query)
+        try:
+            safe = _assert_read_only(query)
+        except ValueError as exc:
+            return f"Not run. {exc}."
         result = db.run_no_throw(safe)
         return result if isinstance(result, str) else str(result)
 
@@ -116,7 +120,8 @@ SQL_SYSTEM = (
     "You are a read-only curriculum catalogue assistant for ScholarsCrib. "
     "Answer questions about subjects, topics, lessons, and curriculum structure "
     "using the SQL tools. Only SELECT queries. Prefer small result sets "
-    "(LIMIT 25). If the question is not about curriculum structure, say so."
+    "(LIMIT 25). When a LIMIT could hide rows, also COUNT them and give the "
+    "real total. If the question is not about curriculum structure, say so."
 )
 
 
@@ -128,9 +133,9 @@ def build_sql_subgraph():
     tools = _build_tools()
     model = get_chat_model(settings.effective_grader_model).bind_tools(tools)
 
-    def agent(state: SqlAgentState) -> dict[str, Any]:
+    async def agent(state: SqlAgentState) -> dict[str, Any]:
         messages = [SystemMessage(content=SQL_SYSTEM), *state["messages"]]
-        response = model.invoke(messages)
+        response = await model.ainvoke(messages)
         return {"messages": [response]}
 
     graph = StateGraph(SqlAgentState)
@@ -139,7 +144,8 @@ def build_sql_subgraph():
     graph.add_edge(START, "agent")
     graph.add_conditional_edges("agent", tools_condition)
     graph.add_edge("tools", "agent")
-    return graph.compile()
+    # Its steps are not part of the chat, so they are not saved with it.
+    return graph.compile(checkpointer=False)
 
 
 _sql_graph = None
@@ -156,11 +162,16 @@ def get_sql_subgraph():
     return _sql_graph
 
 
-def run_sql_agent(question: str) -> str:
-    """Invoke the SQL subgraph and return the final assistant text."""
-    graph = get_sql_subgraph()
-    result = graph.invoke(
-        {"messages": [HumanMessage(content=question)]},
+async def run_sql_agent(question: str, *, recent: str = "") -> str:
+    """Invoke the SQL subgraph and return the final assistant text.
+
+    ``recent`` is what was said just before, for a question that refers to it.
+    """
+    # Building it connects to the database, so the first time gets a thread.
+    graph = await asyncio.to_thread(get_sql_subgraph)
+    asked = f"Said before:\n{recent}\n\nQuestion: {question}" if recent else question
+    result = await graph.ainvoke(
+        {"messages": [HumanMessage(content=asked)]},
         {"recursion_limit": 12},
     )
     messages = result.get("messages") or []

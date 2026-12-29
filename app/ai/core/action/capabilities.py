@@ -18,16 +18,16 @@ LOAD_TOOLS = "load_tools"
 Catalog = dict[str, list[str]]
 
 CAPABILITIES_GUIDE = (
-    "\nCapabilities. You can only call the tools bound to this turn, but you "
-    "can do more than they show. Each turn opens only the areas it seems to "
-    "need, so a missing tool does NOT mean you lack the ability. Before you "
+    "\nCapabilities. You can only call the tools that are open now, but you "
+    "can do more than they show. Only the areas this chat seems to need are "
+    "open, so a missing tool does NOT mean you lack the ability. Before you "
     "ever say you cannot do something, or that you lack access:\n"
     "1. Check the loaded tools below and in your tool list.\n"
     "2. Check the other areas below. If the request fits one, call "
     "`load_tools` with that area's name, then continue with the new tools.\n"
     "Only say you cannot do something when no area below covers it. Never "
     "refuse because a tool is not loaded yet.\n"
-    "Loaded this turn: {loaded}\n"
+    "Open now: {loaded}\n"
     "Other areas you can open with `load_tools`: {others}\n"
 )
 
@@ -94,6 +94,7 @@ async def run_tools_with_loading(
     catalog: Catalog,
     tools_for: Callable[[list[str]], list[Any]],
     audience: str,
+    session: Any = None,
 ) -> dict[str, Any]:
     """Run a turn's tool calls, answering ``load_tools`` and widening domains."""
     from app.ai.core.guardrails import run_guarded_tools
@@ -107,7 +108,9 @@ async def run_tools_with_loading(
         bound = tools_for(domains)
         if not bound:
             return {}
-        return await run_guarded_tools(state, bound, audience=cast(Any, audience))
+        return await run_guarded_tools(
+            state, bound, audience=cast(Any, audience), session=session
+        )
 
     replies, domains = load_tools_replies(loads, domains, catalog)
     out: dict[str, Any] = {"messages": replies, "domains": domains}
@@ -120,7 +123,9 @@ async def run_tools_with_loading(
         **state,
         "messages": [*[m for m in messages if m is not last], trimmed],
     }
-    ran = await run_guarded_tools(sub_state, bound, audience=cast(Any, audience))
+    ran = await run_guarded_tools(
+        sub_state, bound, audience=cast(Any, audience), session=session
+    )
     out["messages"] = [*replies, *(ran.get("messages") or [])]
     if "decision_meta" in ran:
         out["decision_meta"] = ran["decision_meta"]

@@ -219,6 +219,7 @@ _DEFAULT_OUTCOME = {
     "delete_study_plan": "Your study plan was archived.",
     "set_study_plan_positions": "Your class position was updated.",
     "set_study_plan_item_status": "Session updated.",
+    "remember": "Saved to what Astra remembers.",
 }
 
 
@@ -229,12 +230,15 @@ def proposal_outcome(
     result: dict | None,
     tool: str | None,
 ) -> list[dict]:
-    """Study-plan wording and the link to the plan, on top of the shared builder."""
+    """Wording and a link to what changed, on top of the shared builder."""
     return _outcome(
         surface,
         approved=approved,
         result=result,
         tool=tool,
         defaults=_DEFAULT_OUTCOME,
-        links=dict.fromkeys(_LINKED_TOOLS, _PLAN_LINK),
+        links={
+            **dict.fromkeys(_LINKED_TOOLS, _PLAN_LINK),
+            "remember": ("See what Astra remembers", "/settings?tab=study"),
+        },
     )

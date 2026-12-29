@@ -91,18 +91,43 @@ def proposal_surface(proposal: dict) -> list[dict]:
     summary = _short(proposal.get("summary"), 3000)
     if not action_id or not summary:
         return []
-    return build_surface(
-        "proposal",
-        [
+    card: dict[str, Any] = {
+        "id": "proposal",
+        "component": "ActionProposal",
+        "actionId": action_id,
+        "summary": summary,
+        "destructive": bool(proposal.get("destructive")),
+    }
+    steps = proposal.get("steps")
+    if isinstance(steps, list) and steps:
+        card["steps"] = [
             {
-                "id": "proposal",
-                "component": "ActionProposal",
-                "actionId": action_id,
-                "summary": summary,
-                "destructive": bool(proposal.get("destructive")),
+                "summary": _short(step.get("summary"), 2000),
+                "destructive": bool(step.get("destructive")),
+                **({"details": step["details"]} if step.get("details") else {}),
             }
-        ],
-    )
+            for step in steps
+        ]
+        note = _short(proposal.get("note"), 400)
+        if note:
+            card["note"] = note
+    return build_surface("proposal", [card])
+
+
+def _settled_steps(card: dict, approved: bool, result: dict | None) -> list[dict]:
+    """The card's steps with how each one ended."""
+    steps = [step for step in card.get("steps") or [] if isinstance(step, dict)]
+    ended = (result or {}).get("steps")
+    if not approved or not isinstance(ended, list) or len(ended) != len(steps):
+        return steps
+    return [
+        {
+            **step,
+            "status": outcome.get("status"),
+            "outcome": _short(outcome.get("message"), 400),
+        }
+        for step, outcome in zip(steps, ended, strict=True)
+    ]
 
 
 def stat_card(
@@ -193,7 +218,19 @@ def proposal_outcome(
         "status": status,
         "outcome": outcome,
     }
-    link = (links or {}).get(str(tool))
-    if status == "applied" and link:
+    steps = _settled_steps(card, approved, result)
+    done = [str(tool)] if status == "applied" else []
+    if steps:
+        updated["steps"] = steps
+        if card.get("note"):
+            updated["note"] = card["note"]
+        ended = (result or {}).get("steps") if approved else None
+        if isinstance(ended, list):
+            updated["outcome"] = _short((result or {}).get("headline"), 200) or outcome
+            done = [str(s.get("tool")) for s in ended if s.get("status") == "done"]
+    link = (
+        next((links[name] for name in done if name in links), None) if links else None
+    )
+    if link:
         updated["linkLabel"], updated["linkPath"] = link
     return update_surface("proposal", [updated])

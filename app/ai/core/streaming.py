@@ -7,7 +7,7 @@ owns the emit/heartbeat/spawn plumbing both tutor and admin reuse.
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Coroutine
+from collections.abc import AsyncGenerator, Coroutine
 from typing import Any
 
 from sqlalchemy import text
@@ -81,6 +81,33 @@ async def beat_loop(
                 await session.commit()
         except Exception:
             logger.exception("%s run heartbeat failed", label)
+
+
+async def within(events: Any, seconds: float) -> AsyncGenerator[Any]:
+    """``events``, or TimeoutError once ``seconds`` have passed in all."""
+    deadline = asyncio.get_running_loop().time() + seconds
+    try:
+        while True:
+            async with asyncio.timeout_at(deadline):
+                try:
+                    event = await anext(events)
+                except StopAsyncIteration:
+                    return
+            yield event
+    finally:
+        await events.aclose()
+
+
+_unattended: set[asyncio.Task] = set()
+
+
+async def finish_regardless[T](work: Coroutine[Any, Any, T]) -> T:
+    """Run ``work`` to its end even if the caller goes away. An approved change
+    must not stop half-way because a tab was closed."""
+    task = asyncio.create_task(work)
+    _unattended.add(task)
+    task.add_done_callback(_unattended.discard)
+    return await asyncio.shield(task)
 
 
 def spawn_run(

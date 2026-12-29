@@ -4,17 +4,33 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-from collections.abc import AsyncIterator
-from typing import Any
+from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable
+from functools import partial
+from typing import Any, cast
 
 from fastapi_pagination.ext.sqlalchemy import apaginate
-from langchain_core.messages import AIMessage, HumanMessage
+from langchain_core.messages import AIMessage
 from langchain_core.runnables import RunnableConfig
 from langgraph.types import Command
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.ai.core.action.tool_calls import tool_context
 from app.ai.core.checkpointer import get_checkpointer
+from app.ai.core.claims import (
+    Claim,
+    active_run,
+    claim_thread,
+    held_thread,
+    is_busy,
+    run_active,
+)
+from app.ai.core.conversation import (
+    HISTORY_VERSION,
+    last_answer,
+    replace_last_answer,
+    turn_messages,
+)
 from app.ai.core.genui import (
     A2uiTurn,
     has_a2ui_markup,
@@ -23,6 +39,7 @@ from app.ai.core.genui import (
 )
 from app.ai.core.genui.build import SurfaceCollector
 from app.ai.core.genui.legacy import legacy_ui_to_a2ui
+from app.ai.core.grounding import figure_notice
 from app.ai.core.guardrails import (
     apply_output_guard,
     canned_reply,
@@ -30,13 +47,20 @@ from app.ai.core.guardrails import (
     guard_output,
 )
 from app.ai.core.llm import get_grader_model
-from app.ai.core.memory import get_memory_store
 from app.ai.core.message_text import visible_assistant_text
+from app.ai.core.run_record import (
+    current_record,
+    failure_code,
+    record_call,
+    record_stream,
+)
+from app.ai.core.runs import KEY_EVENTS
 from app.ai.core.stream_control import (
     begin_stream,
     end_stream,
     request_stop,
     should_stop,
+    watch_for_stop,
 )
 from app.ai.core.stream_events import (
     ToolTracker,
@@ -45,10 +69,12 @@ from app.ai.core.stream_events import (
     is_stale_run,
     partial_from_events,
 )
-from app.ai.core.streaming import beat_loop, spawn_run
+from app.ai.core.streaming import beat_loop, finish_regardless, spawn_run, within
+from app.ai.core.titles import TitleWriter, needs_title
 from app.ai.rag.vectorstore import require_rag
 from app.ai.tutor.graph import TutorState, get_tutor_graph
 from app.ai.tutor.limits import enforce_tutor_quota
+from app.ai.tutor.page import tutor_page
 from app.ai.tutor.prompts import TITLE_PROMPT
 from app.ai.tutor.proposals import public_proposal, resume_command
 from app.ai.tutor.runs import (
@@ -72,6 +98,7 @@ from app.ai.tutor.tools.context import (
 )
 from app.ai.tutor.tracing import with_tutor_trace
 from app.api.schemas import (
+    AstraPageIn,
     TutorActionResumeIn,
     TutorFeedbackIn,
     TutorMessageIn,
@@ -99,6 +126,9 @@ from app.services.product_events import capture
 _ANSWER_NODES = frozenset(
     {"generate_answer", "chitchat", "sql_agent", "action_agent", "action_outcome"}
 )
+# ``check_figures`` replaces an answer it rewrote, without streaming it again.
+RECURSION_LIMIT = 40
+_FINAL_NODES = _ANSWER_NODES | {"check_figures"}
 
 
 def _thread_out(thread: ChatThread, messages: list[ChatMessage] | None = None) -> dict:
@@ -137,7 +167,7 @@ def _message_out(message: ChatMessage) -> dict:
 async def _auto_title(text: str) -> str:
     try:
         model = get_grader_model()
-        response = model.invoke(
+        response = await model.ainvoke(
             [{"role": "user", "content": TITLE_PROMPT.format(message=text[:500])}]
         )
         cleaned = visible_assistant_text(response.content).strip().strip('"')[:80]
@@ -259,7 +289,7 @@ class CreateTutorThreadService:
             )
             await chat_messages_repository.add(self.session, user_msg, flush=True)
             assistant_payload = await _run_graph_and_persist(
-                self.session, thread, first
+                self.session, thread, user_msg, self.body.context
             )
 
         messages = await chat_messages_repository.for_thread(self.session, thread.id)
@@ -400,9 +430,12 @@ class PostTutorMessageService:
             role="user",
             content=content,
         )
-        await chat_messages_repository.add(self.session, user_msg, flush=True)
-        await _ensure_thread_title(self.session, thread, content)
-        assistant = await _run_graph_and_persist(self.session, thread, content)
+        async with held_thread(self.session, hub, ChatThread, thread.id):
+            await chat_messages_repository.add(self.session, user_msg, flush=True)
+            assistant = await _run_graph_and_persist(
+                self.session, thread, user_msg, self.body.context
+            )
+            await _ensure_thread_title(self.session, thread, content)
         capture(
             self.user_id,
             "tutor_message_sent",
@@ -461,12 +494,18 @@ owned_thread = _owned_thread
 
 
 def _graph_config(thread: ChatThread) -> RunnableConfig:
-    return {"configurable": {"thread_id": thread.id, "user_id": thread.user_id}}
-
-
-def _graph_input(thread: ChatThread, messages: list, question: str) -> TutorState:
     return {
+        "configurable": {"thread_id": thread.id, "user_id": thread.user_id},
+        "recursion_limit": RECURSION_LIMIT,
+    }
+
+
+def _graph_input(
+    thread: ChatThread, messages: list, question: str, scope: dict | None = None
+) -> TutorState:
+    state: TutorState = {
         "messages": messages,
+        "history_version": HISTORY_VERSION,
         "question": question,
         "documents": [],
         "citations": [],
@@ -477,9 +516,7 @@ def _graph_input(thread: ChatThread, messages: list, question: str) -> TutorStat
         "lesson_id": thread.lesson_id,
         "user_id": thread.user_id,
         "route": None,
-        "summary": "",
         "sql_result": "",
-        "long_term_context": "",
         "decision_trace": [],
         "decision_meta": {},
         "skip_rewrite": False,
@@ -487,7 +524,9 @@ def _graph_input(thread: ChatThread, messages: list, question: str) -> TutorStat
         "pending_action": None,
         "action_decision": None,
         "action_result": None,
+        "unverified": [],
     }
+    return cast(TutorState, {**state, **(scope or {})})
 
 
 def _interrupt_value(snapshot: Any) -> dict | None:
@@ -551,30 +590,28 @@ async def _settle_proposal_message(
     return None
 
 
-async def _assert_no_pending(graph: Any, config: RunnableConfig) -> None:
+async def _assert_no_pending(graph: Any, config: RunnableConfig) -> dict:
+    """The thread's current graph state, refused while an action waits."""
     snapshot = await graph.aget_state(config)
     if _interrupt_value(snapshot):
         raise ApiError(
             409,
             "Approve or dismiss the pending action before sending another message",
         )
+    return snapshot.values or {}
 
 
-def _history_messages(rows: list[ChatMessage]) -> list:
-    messages = []
-    for msg in rows:
-        if msg.role == "user":
-            messages.append(HumanMessage(content=msg.content))
-        elif msg.role == "assistant":
-            messages.append(AIMessage(content=msg.content))
-    return messages
-
-
+@record_call("tutor", "message")
 async def _run_graph_and_persist(
-    session: AsyncSession, thread: ChatThread, user_text: str
+    session: AsyncSession,
+    thread: ChatThread,
+    question: ChatMessage,
+    context: AstraPageIn | None = None,
 ) -> dict:
+    user_text = question.content
     input_decision = await guard_input(user_text, audience="student")
     if input_decision.action != "pass":
+        current_record().finish("blocked")
         content = canned_reply(input_decision.action, "student")
         assistant = ChatMessage(
             id=cuid(),
@@ -588,32 +625,39 @@ async def _run_graph_and_persist(
         await session.flush()
         return _message_out(assistant)
 
+    # A quiz made by a tool belongs to this chat, which must exist by then.
+    await session.commit()
     history = await chat_messages_repository.for_thread(session, thread.id)
-    lc_messages = []
-    for msg in history:
-        if msg.role == "user":
-            lc_messages.append(HumanMessage(content=msg.content))
-        elif msg.role == "assistant":
-            lc_messages.append(AIMessage(content=msg.content))
-
     checkpointer = get_checkpointer()
-    store = get_memory_store()
-    graph = get_tutor_graph(checkpointer=checkpointer, store=store)
+    graph = get_tutor_graph(checkpointer=checkpointer)
     config = _graph_config(thread)
-    token = set_tool_context(
-        await load_tool_context(session, thread.user_id, thread.id)
-    )
+    tools_for = await tool_context(load_tool_context, thread.user_id, thread.id)
+    token = set_tool_context(tools_for)
     pending: dict | None = None
     proposal: dict | None = None
     try:
-        await _assert_no_pending(graph, config)
-        result = await graph.ainvoke(
-            _graph_input(thread, lc_messages, user_text),
-            config=with_tutor_trace(config, thread, kind="message"),
-        )
+        values = await _assert_no_pending(graph, config)
+        page, scope = await tutor_page(tools_for, thread, context)
+        try:
+            async with asyncio.timeout(settings.astra_run_timeout_seconds):
+                result = await graph.ainvoke(
+                    _graph_input(
+                        thread,
+                        turn_messages(values, history, question.id, page),
+                        user_text,
+                        scope,
+                    ),
+                    config=with_tutor_trace(config, thread, kind="message"),
+                )
+        except TimeoutError as exc:
+            current_record().fail(exc)
+            raise ApiError(
+                504, "That took too long, so Astra stopped.", code="TIMEOUT"
+            ) from exc
         snapshot = await graph.aget_state(config)
         pending = _interrupt_value(snapshot)
         if pending:
+            current_record().finish("paused")
             proposal = _proposal_payload(pending, _checkpoint_id(snapshot))
             assistant = ChatMessage(
                 id=cuid(),
@@ -633,6 +677,8 @@ async def _run_graph_and_persist(
             )
             out_decision = await guard_output(content, audience="student")
             content = apply_output_guard(content, out_decision, audience="student")
+            if out_decision.action != "pass":
+                await replace_last_answer(graph, config, content)
             assistant = ChatMessage(
                 id=cuid(),
                 thread_id=thread.id,
@@ -641,11 +687,12 @@ async def _run_graph_and_persist(
                 grounded_on=(
                     []
                     if out_decision.action != "pass"
-                    else (result.get("citations") or [])
+                    else [*(result.get("citations") or []), *figure_notice(result)]
                 ),
             )
     finally:
         reset_tool_context(token)
+        await tools_for.session.close()
     await chat_messages_repository.add(session, assistant, flush=True)
     thread.updated_at = utcnow()
     await session.flush()
@@ -657,29 +704,8 @@ async def _run_graph_and_persist(
 
 
 def _reject_if_running(thread: ChatThread) -> None:
-    live = hub.for_thread(thread.id)
-    if live is not None and live.status == "running":
-        raise ApiError(409, "A reply is still running")
-    stored = thread.active_run if isinstance(thread.active_run, dict) else None
-    if (
-        isinstance(stored, dict)
-        and stored.get("status") == "running"
-        and not is_stale_run(stored)
-        and live is None
-    ):
-        raise ApiError(409, "A reply is still running")
-
-
-def _tool_snapshot(tools: ToolTracker) -> list[dict]:
-    return [
-        {
-            "id": item["id"],
-            "name": item["name"],
-            "phase": item["phase"],
-            "summary": item["summary"],
-        }
-        for item in tools.records
-    ]
+    if is_busy(hub, thread.id, thread.active_run):
+        raise run_active()
 
 
 async def _commit_assistant(
@@ -690,13 +716,17 @@ async def _commit_assistant(
     grounded_on: list | None,
     tools: list | None = None,
     a2ui: list | None = None,
+    on_block: Callable[[str], Awaitable[None]] | None = None,
 ) -> dict:
+    """Screen and save a reply. ``on_block`` gets the safe text that replaced it."""
     visible = strip_a2ui(content)
     out_decision = await guard_output(visible, audience="student")
     if out_decision.action != "pass":
         visible = apply_output_guard(visible, out_decision, audience="student")
         grounded_on = []
         a2ui = None
+        if on_block is not None:
+            await on_block(visible)
     visible = reply_or_apology(visible, bool(a2ui))
     assistant = ChatMessage(
         id=cuid(),
@@ -778,7 +808,7 @@ async def stop_tutor_stream(
     """
     require_rag()
     thread = await _owned_thread(session, user_id, thread_id)
-    result = request_stop(thread.id, stream_id)
+    result = await asyncio.to_thread(request_stop, thread.id, stream_id)
     stored = thread.active_run if isinstance(thread.active_run, dict) else None
     live = hub.for_thread(thread.id)
     matches = stream_id is None or (stored or {}).get("runId") == stream_id
@@ -793,6 +823,7 @@ async def start_message_run(
     thread_id: str,
     content: str,
     tier: str = "FREEMIUM",
+    context: AstraPageIn | None = None,
 ) -> TutorRun:
     """Validate the turn, then keep running after this request ends."""
     require_rag()
@@ -802,15 +833,17 @@ async def start_message_run(
         raise ApiError(400, "content is required")
     thread = await _owned_thread(session, user_id, thread_id)
     _reject_if_running(thread)
-    existing = get_tutor_graph(
-        checkpointer=get_checkpointer(), store=get_memory_store()
-    )
+    existing = get_tutor_graph(checkpointer=get_checkpointer())
     await _assert_no_pending(existing, _graph_config(thread))
-    run = hub.create(user_id, thread.id, cuid())
-    return _spawn(run, _produce_tutor_run(run, user_id, thread.id, text_value))
+    run_id = cuid()
+    await claim_thread(hub, ChatThread, thread.id, run_id)
+    run = hub.create(user_id, thread.id, run_id)
+    return _spawn(
+        run, _produce_tutor_run(run, user_id, thread.id, text_value, context=context)
+    )
 
 
-def start_new_thread_run(
+async def start_new_thread_run(
     body: TutorThreadCreateIn,
     user_id: str,
     *,
@@ -821,7 +854,10 @@ def start_new_thread_run(
     When ``existing_thread_id`` is provided the run attaches to that thread
     immediately instead of creating a fresh one inside the background task.
     """
-    run = hub.create(user_id, existing_thread_id, cuid())
+    run_id = cuid()
+    if existing_thread_id is not None:
+        await claim_thread(hub, ChatThread, existing_thread_id, run_id)
+    run = hub.create(user_id, existing_thread_id, run_id)
     return _spawn(
         run,
         _produce_tutor_run(
@@ -830,6 +866,7 @@ def start_new_thread_run(
             existing_thread_id,
             body.firstMessage or "",
             create=body if existing_thread_id is None else None,
+            context=body.context,
         ),
     )
 
@@ -888,6 +925,7 @@ async def prepare_new_thread_stream(
     return body, existing_thread_id
 
 
+@record_stream("tutor")
 async def _produce_tutor_run(
     run: TutorRun,
     user_id: str,
@@ -895,12 +933,15 @@ async def _produce_tutor_run(
     content: str,
     *,
     create: TutorThreadCreateIn | None = None,
+    context: AstraPageIn | None = None,
 ) -> None:
     """Run the graph on its own task. Disconnect does not cancel it."""
     tools = ToolTracker()
     a2ui_turn = A2uiTurn() if settings.ai_tutor_a2ui_enabled else None
     surfaces = SurfaceCollector()
     heartbeat: asyncio.Task | None = None
+    watcher: asyncio.Task | None = None
+    titles: TitleWriter | None = None
     log: RunLog | None = None
     thread: ChatThread | None = None
     begun = False
@@ -909,9 +950,13 @@ async def _produce_tutor_run(
     async with async_session() as session:
 
         async def emit(event: str, data: dict, *, force: bool = False) -> None:
+            if event == "done" and titles is not None:
+                title = await titles.finish()
+                if title:
+                    data = {**data, "threadTitle": title}
             await run.publish(event, data)
             if log is not None:
-                await log.note(force=force or event != "token")
+                await log.note(force=event in KEY_EVENTS)
 
         async def flush_a2ui() -> None:
             """Finish the A2UI stream: release held text, send last messages."""
@@ -970,6 +1015,7 @@ async def _produce_tutor_run(
                     lesson_id=create.lessonId,
                     exam_type=q_exam_type,
                     exam_year=q_exam_year,
+                    active_run=active_run(run.run_id),
                 )
                 await chat_threads_repository.add(session, thread, flush=True)
                 hub.bind(run, thread.id)
@@ -1000,8 +1046,8 @@ async def _produce_tutor_run(
                 content=text_value,
             )
             await chat_messages_repository.add(session, user_msg, flush=True)
-            await _ensure_thread_title(session, thread, text_value)
             await session.commit()
+            titles = TitleWriter(ChatThread, thread, text_value, _auto_title)
             capture(
                 user_id,
                 "tutor_message_sent",
@@ -1010,6 +1056,7 @@ async def _produce_tutor_run(
             log = RunLog(thread.id, run)
             begin_stream(thread.id, run.run_id)
             begun = True
+            watcher = asyncio.create_task(watch_for_stop(thread.id, run.run_id))
             heartbeat = asyncio.create_task(_beat_loop(thread.id, run))
             await emit(
                 "streamStarted",
@@ -1018,7 +1065,10 @@ async def _produce_tutor_run(
                     "runId": run.run_id,
                     "threadId": thread.id,
                     "userMessageId": user_msg.id,
-                    "threadTitle": thread.title,
+                    # Written beside the answer and sent on ``done``.
+                    "threadTitle": (
+                        None if needs_title(thread.title) else thread.title
+                    ),
                 },
                 force=True,
             )
@@ -1029,6 +1079,7 @@ async def _produce_tutor_run(
 
             input_decision = await guard_input(text_value, audience="student")
             if input_decision.action != "pass":
+                current_record().finish("blocked")
                 message = await _commit_assistant(
                     session,
                     thread,
@@ -1049,21 +1100,30 @@ async def _produce_tutor_run(
                 return
 
             history = await chat_messages_repository.for_thread(session, thread.id)
-            lc_messages = _history_messages(history)
             checkpointer = get_checkpointer()
-            store = get_memory_store()
-            graph = get_tutor_graph(checkpointer=checkpointer, store=store)
+            graph = get_tutor_graph(checkpointer=checkpointer)
             config = _graph_config(thread)
-            token = set_tool_context(
-                await load_tool_context(session, thread.user_id, thread.id)
-            )
+            tools_for = await tool_context(load_tool_context, thread.user_id, thread.id)
+            events: AsyncGenerator[Any] | None = None
+            token = set_tool_context(tools_for)
             cancelled = False
             try:
-                async for event in graph.astream_events(
-                    _graph_input(thread, lc_messages, text_value),
-                    config=with_tutor_trace(config, thread, kind="stream"),
-                    version="v2",
-                ):
+                values = (await graph.aget_state(config)).values
+                page, scope = await tutor_page(tools_for, thread, context)
+                events = within(
+                    graph.astream_events(
+                        _graph_input(
+                            thread,
+                            turn_messages(values, history, user_msg.id, page),
+                            text_value,
+                            scope,
+                        ),
+                        config=with_tutor_trace(config, thread, kind="stream"),
+                        version="v2",
+                    ),
+                    settings.astra_run_timeout_seconds,
+                )
+                async for event in events:
                     if should_stop(thread.id, run.run_id):
                         cancelled = True
                         break
@@ -1083,6 +1143,7 @@ async def _produce_tutor_run(
                             piece = getattr(chunk, "content", None)
                         piece_text = visible_assistant_text(piece, strip=False)
                         if piece_text:
+                            current_record().first_token()
                             final_text_parts.append(piece_text)
                             shown = piece_text
                             if a2ui_turn is not None:
@@ -1093,7 +1154,7 @@ async def _produce_tutor_run(
                                     )
                             if shown:
                                 await emit("token", {"text": shown})
-                    elif graph_kind == "on_chain_end" and name in _ANSWER_NODES:
+                    elif graph_kind == "on_chain_end" and name in _FINAL_NODES:
                         output = event.get("data", {}).get("output") or {}
                         citations = output.get("citations") or citations
                         messages = output.get("messages") or []
@@ -1106,8 +1167,12 @@ async def _produce_tutor_run(
                 snapshot = await graph.aget_state(config)
             finally:
                 reset_tool_context(token)
+                if events is not None:
+                    await events.aclose()
+                await tools_for.session.close()
 
             if cancelled or should_stop(thread.id, run.run_id):
+                current_record().finish("stopped")
                 await emit_closes("failed")
                 await flush_a2ui()
                 full = "".join(final_text_parts).strip()
@@ -1117,7 +1182,7 @@ async def _produce_tutor_run(
                         thread,
                         content=full,
                         grounded_on=citations,
-                        tools=_tool_snapshot(tools),
+                        tools=tools.snapshot(),
                         a2ui=a2ui_for(full),
                     )
                     await emit("assistantMessage", message, force=True)
@@ -1139,13 +1204,14 @@ async def _produce_tutor_run(
                 await emit_closes("done")
                 proposal = _proposal_payload(pending, _checkpoint_id(snapshot))
                 run.status = "paused"
+                current_record().finish("paused")
                 assistant = ChatMessage(
                     id=cuid(),
                     thread_id=thread.id,
                     role="assistant",
                     content=str(proposal["summary"]),
                     grounded_on=[proposal],
-                    tools=_tool_snapshot(tools) or None,
+                    tools=tools.snapshot() or None,
                     a2ui=(
                         [*surfaces.messages, *proposal_surface(proposal)]
                         if a2ui_turn is not None
@@ -1181,30 +1247,19 @@ async def _produce_tutor_run(
 
             await emit_closes("done")
             await flush_a2ui()
-            full = "".join(final_text_parts).strip()
-            if not full:
-                assistant = await _run_graph_and_persist(session, thread, text_value)
-                await session.commit()
-                await emit("assistantMessage", assistant, force=True)
-                await emit(
-                    "done",
-                    {
-                        "ok": True,
-                        "cancelled": False,
-                        "streamId": run.run_id,
-                        "runId": run.run_id,
-                    },
-                    force=True,
-                )
-                return
-
+            full = (
+                "".join(final_text_parts).strip()
+                or last_answer(snapshot.values.get("messages") or [])
+                or "I couldn't put that into a reply."
+            )
             message = await _commit_assistant(
                 session,
                 thread,
                 content=full,
-                grounded_on=citations,
-                tools=_tool_snapshot(tools),
+                grounded_on=[*citations, *figure_notice(snapshot.values)],
+                tools=tools.snapshot(),
                 a2ui=a2ui_for(full),
+                on_block=partial(replace_last_answer, graph, config),
             )
             await emit("assistantMessage", message, force=True)
             await emit(
@@ -1217,9 +1272,11 @@ async def _produce_tutor_run(
                 },
                 force=True,
             )
+            current_record().finish("completed")
         except asyncio.CancelledError:
             raise
-        except Exception:
+        except Exception as exc:
+            current_record().fail(exc)
             logger.exception("tutor run failed")
             if thread is not None and final_text_parts:
                 with contextlib.suppress(Exception):
@@ -1228,7 +1285,7 @@ async def _produce_tutor_run(
                         thread,
                         content="".join(final_text_parts).strip(),
                         grounded_on=citations,
-                        tools=_tool_snapshot(tools),
+                        tools=tools.snapshot(),
                         a2ui=a2ui_for("".join(final_text_parts)),
                     )
             with contextlib.suppress(Exception):
@@ -1238,22 +1295,28 @@ async def _produce_tutor_run(
                     {
                         "ok": False,
                         "cancelled": False,
+                        "code": failure_code(exc),
                         "streamId": run.run_id,
                         "runId": run.run_id,
                     },
                     force=True,
                 )
         finally:
-            if heartbeat is not None:
-                heartbeat.cancel()
-                with contextlib.suppress(asyncio.CancelledError):
-                    await heartbeat
+            if titles is not None:
+                titles.cancel()
+            for helper in (heartbeat, watcher):
+                if helper is not None:
+                    helper.cancel()
+                    with contextlib.suppress(asyncio.CancelledError):
+                        await helper
             if run.status != "paused":
                 await run.seal()
                 run.status = "finished"
                 if log is not None:
                     await grace_before_clear()
                     await log.clear()
+                elif run.thread_id:
+                    await Claim(ChatThread, run.thread_id, run.run_id).release()
                 hub.drop(run)
             else:
                 await run.seal()
@@ -1371,7 +1434,7 @@ async def open_run_replay(
         return run.iter_after(replay_cursor(last_event_id, run.events))
     if not stored or stored.get("runId") != run_id:
         raise ApiError(404, "Run not found")
-    if stored.get("status") not in {"running", "paused"}:
+    if stored.get("status") not in {"running", "paused", "finished"}:
         raise ApiError(404, "Run not found")
     if stored.get("status") == "running" and is_stale_run(stored):
         raise ApiError(404, "Run not found")
@@ -1403,7 +1466,8 @@ async def validate_resume(
     makes, so a request that passes here fails there only for a real graph error.
     """
     thread = await _owned_thread(session, user_id, thread_id)
-    graph = get_tutor_graph(checkpointer=get_checkpointer(), store=get_memory_store())
+    _reject_if_running(thread)
+    graph = get_tutor_graph(checkpointer=get_checkpointer())
     pending = _interrupt_value(await graph.aget_state(_graph_config(thread)))
     if pending is None:
         raise ApiError(409, "No action waiting for approval")
@@ -1412,12 +1476,13 @@ async def validate_resume(
     resume_command(pending, body.approved, body.args)
 
 
+@record_call("tutor", "resume")
 async def _resume_graph(
     session: AsyncSession, thread: ChatThread, body: TutorActionResumeIn
 ) -> tuple[dict | None, dict | None, dict | None]:
     """Run the decision. The first item is the follow-up message, or None when
     the approval card itself shows the outcome (then no message is added)."""
-    graph = get_tutor_graph(checkpointer=get_checkpointer(), store=get_memory_store())
+    graph = get_tutor_graph(checkpointer=get_checkpointer())
     config = _graph_config(thread)
     snapshot = await graph.aget_state(config)
     pending = _interrupt_value(snapshot)
@@ -1488,9 +1553,10 @@ async def resume_tutor_action(
     """Approve or reject a paused study-plan proposal. Does not spend a message."""
     require_rag()
     thread = await _owned_thread(session, user_id, thread_id)
-    message, action_result, proposal_message = await _resume_graph(
-        session, thread, body
-    )
+    async with held_thread(session, hub, ChatThread, thread.id):
+        message, action_result, proposal_message = await _resume_graph(
+            session, thread, body
+        )
     return {
         "ok": True,
         "approved": body.approved,
@@ -1503,31 +1569,42 @@ async def resume_tutor_action(
 async def stream_resume_tutor_action(
     user_id: str, thread_id: str, body: TutorActionResumeIn
 ) -> AsyncIterator[dict]:
-    async with async_session() as session:
-        require_rag()
-        thread = await _owned_thread(session, user_id, thread_id)
-        message, action_result, proposal_message = await _resume_graph(
-            session, thread, body
-        )
-        await session.commit()
-        event = "actionExecuted" if body.approved else "actionRejected"
-        yield {
-            "event": event,
-            "data": {
-                **(action_result or {"approved": body.approved}),
-                "proposalMessage": proposal_message,
-            },
-        }
-        if proposal_message is not None:
-            yield {"event": "proposalSettled", "data": proposal_message}
-        if message is not None:
-            yield {"event": "assistantMessage", "data": message}
+    async def decide() -> tuple[dict | None, dict | None, dict | None]:
+        async with async_session() as session:
+            require_rag()
+            thread = await _owned_thread(session, user_id, thread_id)
+            async with held_thread(session, hub, ChatThread, thread.id):
+                return await _resume_graph(session, thread, body)
+
+    try:
+        message, action_result, proposal_message = await finish_regardless(decide())
+    except Exception as exc:
+        # The response has started, so a refusal has to be an event.
+        if not isinstance(exc, ApiError):
+            logger.exception("astra approval failed")
         yield {
             "event": "done",
-            "data": {
-                "ok": True,
-                "cancelled": False,
-                "paused": False,
-                "approved": body.approved,
-            },
+            "data": {"ok": False, "cancelled": False, "code": failure_code(exc)},
         }
+        return
+    event = "actionExecuted" if body.approved else "actionRejected"
+    yield {
+        "event": event,
+        "data": {
+            **(action_result or {"approved": body.approved}),
+            "proposalMessage": proposal_message,
+        },
+    }
+    if proposal_message is not None:
+        yield {"event": "proposalSettled", "data": proposal_message}
+    if message is not None:
+        yield {"event": "assistantMessage", "data": message}
+    yield {
+        "event": "done",
+        "data": {
+            "ok": True,
+            "cancelled": False,
+            "paused": False,
+            "approved": body.approved,
+        },
+    }

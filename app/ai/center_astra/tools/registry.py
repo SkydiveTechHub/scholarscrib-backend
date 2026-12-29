@@ -47,6 +47,11 @@ def center_astra_tool_spec(name: str) -> CenterAstraToolSpec | None:
     return _SPECS.get(name)
 
 
+def is_change(name: str) -> bool:
+    spec = _SPECS.get(name)
+    return spec is not None and spec.mutating
+
+
 def center_astra_tool_names() -> set[str]:
     return set(_SPECS)
 

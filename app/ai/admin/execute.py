@@ -6,9 +6,9 @@ from typing import Any
 
 from pydantic import ValidationError
 
-from app.ai.admin.compact import scrub
 from app.ai.admin.context import AdminToolContext
 from app.ai.admin.tools.registry import admin_tool_spec
+from app.ai.core.results import scrub
 from app.core.errors import ApiError
 from app.core.logger import logger
 

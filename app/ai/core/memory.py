@@ -1,4 +1,7 @@
-"""Long-term memory store (cross-thread), via AsyncPostgresStore.
+"""Facts student Astra used to save by itself, before it asked first.
+
+Nothing reads or adds to them now: see ``app/services/tutor_memory.py``. The
+store stays open so deleting an account still erases them.
 
 Opened once for the duration of the server (FastAPI lifespan), matching the
 LangGraph custom-store pattern.

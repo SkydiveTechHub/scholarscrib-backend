@@ -142,7 +142,9 @@ async def post_message_stream(
     session: AnSession,
     tutor: Annotated[TutorPrincipal, Depends(require_tutor)],
 ):
-    run = await start_message_run(session, tutor.id, center_id, thread_id, body.content)
+    run = await start_message_run(
+        session, tutor.id, center_id, thread_id, body.content, body.context
+    )
     return await sse_response(run.iter_after(0))
 
 

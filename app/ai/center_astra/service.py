@@ -4,11 +4,12 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-from collections.abc import AsyncIterator
+from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable
+from functools import partial
 from typing import Any
 
 from fastapi_pagination.ext.sqlalchemy import apaginate
-from langchain_core.messages import AIMessage, HumanMessage
+from langchain_core.messages import AIMessage
 from langchain_core.runnables import RunnableConfig
 from langgraph.types import Command
 from sqlalchemy import select
@@ -24,6 +25,7 @@ from app.ai.center_astra.graph import (
     CenterAstraState,
     get_center_astra_graph,
 )
+from app.ai.center_astra.page import center_page
 from app.ai.center_astra.prompts import TITLE_PROMPT
 from app.ai.center_astra.proposals import public_proposal, resume_command
 from app.ai.center_astra.runs import (
@@ -34,9 +36,24 @@ from app.ai.center_astra.runs import (
     visible_active_run,
 )
 from app.ai.center_astra.surfaces import center_surface_for_tool
+from app.ai.core.action.tool_calls import tool_context
 from app.ai.core.checkpointer import get_checkpointer
+from app.ai.core.claims import (
+    Claim,
+    claim_thread,
+    held_thread,
+    is_busy,
+    run_active,
+)
+from app.ai.core.conversation import (
+    HISTORY_VERSION,
+    last_answer,
+    replace_last_answer,
+    turn_messages,
+)
 from app.ai.core.genui.components import proposal_outcome, proposal_surface
 from app.ai.core.genui.stream import ToolSurfaces
+from app.ai.core.grounding import figure_notice
 from app.ai.core.guardrails import (
     apply_output_guard,
     canned_reply,
@@ -45,12 +62,19 @@ from app.ai.core.guardrails import (
 )
 from app.ai.core.llm import get_grader_model
 from app.ai.core.message_text import visible_assistant_text
-from app.ai.core.runs import grace_before_clear, replay_cursor
+from app.ai.core.run_record import (
+    current_record,
+    failure_code,
+    record_call,
+    record_stream,
+)
+from app.ai.core.runs import KEY_EVENTS, grace_before_clear, replay_cursor
 from app.ai.core.stream_control import (
     begin_stream,
     end_stream,
     request_stop,
     should_stop,
+    watch_for_stop,
 )
 from app.ai.core.stream_events import (
     ToolTracker,
@@ -59,8 +83,10 @@ from app.ai.core.stream_events import (
     is_stale_run,
     partial_from_events,
 )
-from app.ai.core.streaming import beat_loop, spawn_run
+from app.ai.core.streaming import beat_loop, finish_regardless, spawn_run, within
+from app.ai.core.titles import TitleWriter, needs_title
 from app.api.schemas import (
+    AstraPageIn,
     CenterAstraMessageIn,
     CenterAstraResumeIn,
     CenterAstraThreadCreateIn,
@@ -80,6 +106,8 @@ from app.services.centers.access import load_staff_center
 from app.services.centers.tokens import deduct_turn_tokens
 
 _ANSWER_NODES = frozenset({"chitchat", "action_agent", "action_outcome"})
+# ``check_figures`` replaces an answer it rewrote, without streaming it again.
+_FINAL_NODES = _ANSWER_NODES | {"check_figures"}
 
 
 def _thread_out(
@@ -113,7 +141,7 @@ def _message_out(message: CenterChatMessage) -> dict:
 
 async def _auto_title(text_value: str) -> str:
     try:
-        response = get_grader_model().invoke(
+        response = await get_grader_model().ainvoke(
             [{"role": "user", "content": TITLE_PROMPT.format(message=text_value[:500])}]
         )
         cleaned = visible_assistant_text(response.content).strip().strip('"')[:80]
@@ -158,24 +186,15 @@ def _graph_config(thread: CenterChatThread) -> RunnableConfig:
 def _graph_input(messages: list, question: str) -> CenterAstraState:
     return {
         "messages": messages,
+        "history_version": HISTORY_VERSION,
         "question": question,
         "route": None,
-        "domains": [],
         "decision_meta": {},
         "pending_action": None,
         "action_decision": None,
         "action_result": None,
+        "unverified": [],
     }
-
-
-def _history_messages(rows: list[CenterChatMessage]) -> list:
-    messages = []
-    for message in rows:
-        if message.role == "user":
-            messages.append(HumanMessage(content=message.content))
-        elif message.role == "assistant":
-            messages.append(AIMessage(content=message.content))
-    return messages
 
 
 def _interrupt_value(snapshot: Any) -> dict | None:
@@ -234,59 +253,33 @@ async def _settle_proposal_message(
     return None
 
 
-async def _assert_no_pending(graph: Any, config: RunnableConfig) -> None:
+async def _assert_no_pending(graph: Any, config: RunnableConfig) -> dict:
+    """The thread's current graph state, refused while an action waits."""
     snapshot = await graph.aget_state(config)
     if _interrupt_value(snapshot):
         raise ApiError(
             409,
             "Approve or dismiss the pending action before sending another message",
         )
+    return snapshot.values or {}
 
 
 def _reject_if_running(thread: CenterChatThread) -> None:
-    live = hub.for_thread(thread.id)
-    if live is not None and live.status == "running":
-        raise ApiError(409, "A reply is still running")
-    stored = thread.active_run if isinstance(thread.active_run, dict) else None
-    if (
-        isinstance(stored, dict)
-        and stored.get("status") == "running"
-        and not is_stale_run(stored)
-        and live is None
-    ):
-        raise ApiError(409, "A reply is still running")
+    if is_busy(hub, thread.id, thread.active_run):
+        raise run_active()
 
 
-def _tool_snapshot(tools: ToolTracker) -> list[dict]:
-    return [
-        {
-            "id": item["id"],
-            "name": item["name"],
-            "phase": item["phase"],
-            "summary": item["summary"],
-        }
-        for item in tools.records
-    ]
-
-
-def _last_assistant_text(snapshot: Any) -> str:
-    """Last assistant sentence, skipping a tool call whose content is empty."""
-    values = getattr(snapshot, "values", None) or {}
-    messages = values.get("messages") or []
-    for message in reversed(messages):
-        if not isinstance(message, AIMessage):
-            continue
-        text = visible_assistant_text(getattr(message, "content", "")).strip()
-        if text:
-            return text
-    return ""
-
-
+@record_call("center", "message")
 async def _run_graph_and_persist(
-    session: AsyncSession, thread: CenterChatThread, user_text: str
+    session: AsyncSession,
+    thread: CenterChatThread,
+    question: CenterChatMessage,
+    context: AstraPageIn | None = None,
 ) -> dict:
+    user_text = question.content
     input_decision = await guard_input(user_text, audience="admin")
     if input_decision.action != "pass":
+        current_record().finish("blocked")
         assistant = CenterChatMessage(
             id=cuid(),
             thread_id=thread.id,
@@ -302,19 +295,32 @@ async def _run_graph_and_persist(
     history = await center_chat_messages_repository.for_thread(session, thread.id)
     graph = get_center_astra_graph(checkpointer=get_checkpointer())
     config = _graph_config(thread)
-    token = set_center_astra_context(
-        await load_center_astra_context(session, thread.center_id, thread.tutor_id)
+    tools_for = await tool_context(
+        load_center_astra_context, thread.center_id, thread.tutor_id
     )
+    token = set_center_astra_context(tools_for)
     pending: dict | None = None
     proposal: dict | None = None
     try:
-        await _assert_no_pending(graph, config)
-        result = await graph.ainvoke(
-            _graph_input(_history_messages(history), user_text), config=config
-        )
+        values = await _assert_no_pending(graph, config)
+        page = await center_page(tools_for, context)
+        try:
+            async with asyncio.timeout(settings.astra_run_timeout_seconds):
+                result = await graph.ainvoke(
+                    _graph_input(
+                        turn_messages(values, history, question.id, page), user_text
+                    ),
+                    config=config,
+                )
+        except TimeoutError as exc:
+            current_record().fail(exc)
+            raise ApiError(
+                504, "That took too long, so Astra stopped.", code="TIMEOUT"
+            ) from exc
         snapshot = await graph.aget_state(config)
         pending = _interrupt_value(snapshot)
         if pending:
+            current_record().finish("paused")
             proposal = _proposal_payload(pending, _checkpoint_id(snapshot))
             content = str(proposal["summary"])
             grounded: list | None = [proposal]
@@ -323,7 +329,9 @@ async def _run_graph_and_persist(
             content = visible_assistant_text(getattr(reply, "content", ""))
             out_decision = await guard_output(content, audience="admin")
             content = apply_output_guard(content, out_decision, audience="admin")
-            grounded = []
+            if out_decision.action != "pass":
+                await replace_last_answer(graph, config, content)
+            grounded = figure_notice(result) if out_decision.action == "pass" else []
         assistant = CenterChatMessage(
             id=cuid(),
             thread_id=thread.id,
@@ -333,6 +341,7 @@ async def _run_graph_and_persist(
         )
     finally:
         reset_center_astra_context(token)
+        await tools_for.session.close()
     await center_chat_messages_repository.add(session, assistant, flush=True)
     thread.updated_at = utcnow()
     await session.flush()
@@ -377,15 +386,14 @@ class CreateCenterAstraThreadService:
         await center_chat_threads_repository.add(self.session, thread, flush=True)
         assistant_payload = None
         if first:
+            question = CenterChatMessage(
+                id=cuid(), thread_id=thread.id, role="user", content=first
+            )
             await center_chat_messages_repository.add(
-                self.session,
-                CenterChatMessage(
-                    id=cuid(), thread_id=thread.id, role="user", content=first
-                ),
-                flush=True,
+                self.session, question, flush=True
             )
             assistant_payload = await _run_graph_and_persist(
-                self.session, thread, first
+                self.session, thread, question, self.body.context
             )
         messages = await center_chat_messages_repository.for_thread(
             self.session, thread.id
@@ -519,19 +527,23 @@ class PostCenterAstraMessageService:
         content = self.body.content.strip()
         if not content:
             raise ApiError(400, "content is required")
-        _reject_if_running(thread)
-        await deduct_turn_tokens(
-            self.session,
-            self.center_id,
-            actor_id=self.tutor_id,
-            thread_id=thread.id,
-        )
         user_msg = CenterChatMessage(
             id=cuid(), thread_id=thread.id, role="user", content=content
         )
-        await center_chat_messages_repository.add(self.session, user_msg, flush=True)
-        await _ensure_thread_title(self.session, thread, content)
-        assistant = await _run_graph_and_persist(self.session, thread, content)
+        async with held_thread(self.session, hub, CenterChatThread, thread.id):
+            await deduct_turn_tokens(
+                self.session,
+                self.center_id,
+                actor_id=self.tutor_id,
+                thread_id=thread.id,
+            )
+            await center_chat_messages_repository.add(
+                self.session, user_msg, flush=True
+            )
+            assistant = await _run_graph_and_persist(
+                self.session, thread, user_msg, self.body.context
+            )
+            await _ensure_thread_title(self.session, thread, content)
         return {"userMessage": _message_out(user_msg), "assistantMessage": assistant}
 
 
@@ -543,12 +555,16 @@ async def _commit_assistant(
     grounded_on: list | None,
     tools: list | None = None,
     a2ui: list | None = None,
+    on_block: Callable[[str], Awaitable[None]] | None = None,
 ) -> dict:
+    """Screen and save a reply. ``on_block`` gets the safe text that replaced it."""
     out_decision = await guard_output(content, audience="admin")
     if out_decision.action != "pass":
         content = apply_output_guard(content, out_decision, audience="admin")
         grounded_on = []
         a2ui = None
+        if on_block is not None:
+            await on_block(content)
     assistant = CenterChatMessage(
         id=cuid(),
         thread_id=thread.id,
@@ -625,7 +641,7 @@ async def stop_center_astra_stream(
     stream_id: str | None = None,
 ) -> dict:
     thread = await _owned_thread(session, center_id, tutor_id, thread_id)
-    result = request_stop(thread.id, stream_id)
+    result = await asyncio.to_thread(request_stop, thread.id, stream_id)
     stored = thread.active_run if isinstance(thread.active_run, dict) else None
     live = hub.for_thread(thread.id)
     matches = stream_id is None or (stored or {}).get("runId") == stream_id
@@ -640,31 +656,47 @@ async def start_message_run(
     center_id: str,
     thread_id: str,
     content: str,
+    context: AstraPageIn | None = None,
 ) -> TutorRun:
     text_value = content.strip()
     if not text_value:
         raise ApiError(400, "content is required")
     thread = await _owned_thread(session, center_id, tutor_id, thread_id)
     _reject_if_running(thread)
-    await deduct_turn_tokens(session, center_id, actor_id=tutor_id, thread_id=thread.id)
     existing = get_center_astra_graph(checkpointer=get_checkpointer())
     await _assert_no_pending(existing, _graph_config(thread))
-    run = hub.create(tutor_id, thread.id, cuid())
-    return _spawn(run, _produce_run(run, tutor_id, center_id, thread.id, text_value))
+    run_id = cuid()
+    # Claimed before the charge, so a double click is charged once.
+    claim = await claim_thread(hub, CenterChatThread, thread.id, run_id)
+    try:
+        await deduct_turn_tokens(
+            session, center_id, actor_id=tutor_id, thread_id=thread.id
+        )
+    except BaseException:
+        await claim.release()
+        raise
+    run = hub.create(tutor_id, thread.id, run_id)
+    return _spawn(
+        run, _produce_run(run, tutor_id, center_id, thread.id, text_value, context)
+    )
 
 
+@record_stream("center")
 async def _produce_run(
     run: TutorRun,
     tutor_id: str,
     center_id: str,
     thread_id: str,
     content: str,
+    context: AstraPageIn | None = None,
 ) -> None:
     tools = ToolTracker()
     surfaces = ToolSurfaces(
         settings.ai_center_astra_a2ui_enabled, center_surface_for_tool
     )
     heartbeat: asyncio.Task | None = None
+    watcher: asyncio.Task | None = None
+    titles: TitleWriter | None = None
     log: CenterAstraRunLog | None = None
     thread: CenterChatThread | None = None
     begun = False
@@ -672,9 +704,13 @@ async def _produce_run(
     async with async_session() as session:
 
         async def emit(event: str, data: dict, *, force: bool = False) -> None:
+            if event == "done" and titles is not None:
+                title = await titles.finish()
+                if title:
+                    data = {**data, "threadTitle": title}
             await run.publish(event, data)
             if log is not None:
-                await log.note(force=force or event != "token")
+                await log.note(force=event in KEY_EVENTS)
 
         async def emit_closes(phase: str) -> None:
             for payload in tools.close_remaining(phase):
@@ -689,11 +725,12 @@ async def _produce_run(
                 id=cuid(), thread_id=thread.id, role="user", content=text_value
             )
             await center_chat_messages_repository.add(session, user_msg, flush=True)
-            await _ensure_thread_title(session, thread, text_value)
             await session.commit()
+            titles = TitleWriter(CenterChatThread, thread, text_value, _auto_title)
             log = CenterAstraRunLog(thread.id, run)
             begin_stream(thread.id, run.run_id)
             begun = True
+            watcher = asyncio.create_task(watch_for_stop(thread.id, run.run_id))
             heartbeat = asyncio.create_task(_beat_loop(thread.id, run))
             await emit(
                 "streamStarted",
@@ -702,7 +739,10 @@ async def _produce_run(
                     "runId": run.run_id,
                     "threadId": thread.id,
                     "userMessageId": user_msg.id,
-                    "threadTitle": thread.title,
+                    # Written beside the answer and sent on ``done``.
+                    "threadTitle": (
+                        None if needs_title(thread.title) else thread.title
+                    ),
                 },
                 force=True,
             )
@@ -713,6 +753,7 @@ async def _produce_run(
 
             input_decision = await guard_input(text_value, audience="admin")
             if input_decision.action != "pass":
+                current_record().finish("blocked")
                 message = await _commit_assistant(
                     session,
                     thread,
@@ -737,19 +778,28 @@ async def _produce_run(
             )
             graph = get_center_astra_graph(checkpointer=get_checkpointer())
             config = _graph_config(thread)
-            token = set_center_astra_context(
-                await load_center_astra_context(
-                    session, thread.center_id, thread.tutor_id
-                )
+            tools_for = await tool_context(
+                load_center_astra_context, thread.center_id, thread.tutor_id
             )
+            events: AsyncGenerator[Any] | None = None
+            token = set_center_astra_context(tools_for)
             cancelled = False
             snapshot = None
             try:
-                async for event in graph.astream_events(
-                    _graph_input(_history_messages(history), text_value),
-                    config=config,
-                    version="v2",
-                ):
+                values = (await graph.aget_state(config)).values
+                page = await center_page(tools_for, context)
+                events = within(
+                    graph.astream_events(
+                        _graph_input(
+                            turn_messages(values, history, user_msg.id, page),
+                            text_value,
+                        ),
+                        config=config,
+                        version="v2",
+                    ),
+                    settings.astra_run_timeout_seconds,
+                )
+                async for event in events:
                     if should_stop(thread.id, run.run_id):
                         cancelled = True
                         break
@@ -766,9 +816,10 @@ async def _produce_run(
                             piece = getattr(chunk, "content", None)
                         piece_text = visible_assistant_text(piece, strip=False)
                         if piece_text:
+                            current_record().first_token()
                             final_text_parts.append(piece_text)
                             await emit("token", {"text": piece_text})
-                    elif graph_kind == "on_chain_end" and name in _ANSWER_NODES:
+                    elif graph_kind == "on_chain_end" and name in _FINAL_NODES:
                         output = event.get("data", {}).get("output") or {}
                         messages = output.get("messages") or []
                         if messages:
@@ -780,8 +831,12 @@ async def _produce_run(
                 snapshot = await graph.aget_state(config)
             finally:
                 reset_center_astra_context(token)
+                if events is not None:
+                    await events.aclose()
+                await tools_for.session.close()
 
             if cancelled or should_stop(thread.id, run.run_id):
+                current_record().finish("stopped")
                 await emit_closes("failed")
                 full = "".join(final_text_parts).strip()
                 if full:
@@ -790,7 +845,7 @@ async def _produce_run(
                         thread,
                         content=full,
                         grounded_on=[],
-                        tools=_tool_snapshot(tools),
+                        tools=tools.snapshot(),
                         a2ui=surfaces.saved(),
                     )
                     await emit("assistantMessage", message, force=True)
@@ -812,6 +867,7 @@ async def _produce_run(
                 await emit_closes("done")
                 proposal = _proposal_payload(pending, _checkpoint_id(snapshot))
                 run.status = "paused"
+                current_record().finish("paused")
                 # The approval card is a surface while cards are on for this Astra.
                 card = proposal_surface(proposal) if surfaces.enabled else []
                 assistant = CenterChatMessage(
@@ -820,7 +876,7 @@ async def _produce_run(
                     role="assistant",
                     content=str(proposal["summary"]),
                     grounded_on=[proposal],
-                    tools=_tool_snapshot(tools) or None,
+                    tools=tools.snapshot() or None,
                     a2ui=[*surfaces.messages, *card] or None,
                 )
                 await center_chat_messages_repository.add(
@@ -850,14 +906,17 @@ async def _produce_run(
                 return
 
             await emit_closes("done")
-            full = "".join(final_text_parts).strip() or _last_assistant_text(snapshot)
+            full = "".join(final_text_parts).strip() or last_answer(
+                snapshot.values.get("messages") or []
+            )
             message = await _commit_assistant(
                 session,
                 thread,
                 content=full or "I couldn't put that into a reply.",
-                grounded_on=[],
-                tools=_tool_snapshot(tools),
+                grounded_on=figure_notice(snapshot.values),
+                tools=tools.snapshot(),
                 a2ui=surfaces.saved(),
+                on_block=partial(replace_last_answer, graph, config),
             )
             await emit("assistantMessage", message, force=True)
             await emit(
@@ -870,9 +929,11 @@ async def _produce_run(
                 },
                 force=True,
             )
+            current_record().finish("completed")
         except asyncio.CancelledError:
             raise
-        except Exception:
+        except Exception as exc:
+            current_record().fail(exc)
             logger.exception("center astra run failed")
             if thread is not None and final_text_parts:
                 with contextlib.suppress(Exception):
@@ -881,7 +942,7 @@ async def _produce_run(
                         thread,
                         content="".join(final_text_parts).strip(),
                         grounded_on=[],
-                        tools=_tool_snapshot(tools),
+                        tools=tools.snapshot(),
                         a2ui=surfaces.saved(),
                     )
             with contextlib.suppress(Exception):
@@ -891,22 +952,28 @@ async def _produce_run(
                     {
                         "ok": False,
                         "cancelled": False,
+                        "code": failure_code(exc),
                         "streamId": run.run_id,
                         "runId": run.run_id,
                     },
                     force=True,
                 )
         finally:
-            if heartbeat is not None:
-                heartbeat.cancel()
-                with contextlib.suppress(asyncio.CancelledError):
-                    await heartbeat
+            if titles is not None:
+                titles.cancel()
+            for helper in (heartbeat, watcher):
+                if helper is not None:
+                    helper.cancel()
+                    with contextlib.suppress(asyncio.CancelledError):
+                        await helper
             if run.status != "paused":
                 await run.seal()
                 run.status = "finished"
                 if log is not None:
                     await grace_before_clear()
                     await log.clear()
+                elif run.thread_id:
+                    await Claim(CenterChatThread, run.thread_id, run.run_id).release()
                 hub.drop(run)
             else:
                 await run.seal()
@@ -1022,7 +1089,7 @@ async def open_run_replay(
         return run.iter_after(replay_cursor(last_event_id, run.events))
     if not stored or stored.get("runId") != run_id:
         raise ApiError(404, "Run not found")
-    if stored.get("status") not in {"running", "paused"}:
+    if stored.get("status") not in {"running", "paused", "finished"}:
         raise ApiError(404, "Run not found")
     if stored.get("status") == "running" and is_stale_run(stored):
         raise ApiError(404, "Run not found")
@@ -1058,6 +1125,7 @@ async def validate_resume(
     first, so a request that passes here fails there only for a real graph error.
     """
     thread = await _owned_thread(session, center_id, tutor_id, thread_id)
+    _reject_if_running(thread)
     graph = get_center_astra_graph(checkpointer=get_checkpointer())
     pending = _interrupt_value(await graph.aget_state(_graph_config(thread)))
     if pending is None:
@@ -1067,6 +1135,7 @@ async def validate_resume(
     resume_command(pending, body.approved, body.args)
 
 
+@record_call("center", "resume")
 async def _resume_graph(
     session: AsyncSession, thread: CenterChatThread, body: CenterAstraResumeIn
 ) -> tuple[dict | None, dict | None, dict | None]:
@@ -1140,9 +1209,10 @@ async def resume_center_astra_action(
     body: CenterAstraResumeIn,
 ) -> dict:
     thread = await _owned_thread(session, center_id, tutor_id, thread_id)
-    message, action_result, proposal_message = await _resume_graph(
-        session, thread, body
-    )
+    async with held_thread(session, hub, CenterChatThread, thread.id):
+        message, action_result, proposal_message = await _resume_graph(
+            session, thread, body
+        )
     return {
         "ok": True,
         "approved": body.approved,
@@ -1158,30 +1228,41 @@ async def stream_resume_center_astra_action(
     thread_id: str,
     body: CenterAstraResumeIn,
 ) -> AsyncIterator[dict]:
-    async with async_session() as session:
-        thread = await _owned_thread(session, center_id, tutor_id, thread_id)
-        message, action_result, proposal_message = await _resume_graph(
-            session, thread, body
-        )
-        await session.commit()
-        event = "actionExecuted" if body.approved else "actionRejected"
-        yield {
-            "event": event,
-            "data": {
-                **(action_result or {"approved": body.approved}),
-                "proposalMessage": proposal_message,
-            },
-        }
-        if proposal_message is not None:
-            yield {"event": "proposalSettled", "data": proposal_message}
-        if message is not None:
-            yield {"event": "assistantMessage", "data": message}
+    async def decide() -> tuple[dict | None, dict | None, dict | None]:
+        async with async_session() as session:
+            thread = await _owned_thread(session, center_id, tutor_id, thread_id)
+            async with held_thread(session, hub, CenterChatThread, thread.id):
+                return await _resume_graph(session, thread, body)
+
+    try:
+        message, action_result, proposal_message = await finish_regardless(decide())
+    except Exception as exc:
+        # The response has started, so a refusal has to be an event.
+        if not isinstance(exc, ApiError):
+            logger.exception("astra approval failed")
         yield {
             "event": "done",
-            "data": {
-                "ok": True,
-                "cancelled": False,
-                "paused": False,
-                "approved": body.approved,
-            },
+            "data": {"ok": False, "cancelled": False, "code": failure_code(exc)},
         }
+        return
+    event = "actionExecuted" if body.approved else "actionRejected"
+    yield {
+        "event": event,
+        "data": {
+            **(action_result or {"approved": body.approved}),
+            "proposalMessage": proposal_message,
+        },
+    }
+    if proposal_message is not None:
+        yield {"event": "proposalSettled", "data": proposal_message}
+    if message is not None:
+        yield {"event": "assistantMessage", "data": message}
+    yield {
+        "event": "done",
+        "data": {
+            "ok": True,
+            "cancelled": False,
+            "paused": False,
+            "approved": body.approved,
+        },
+    }

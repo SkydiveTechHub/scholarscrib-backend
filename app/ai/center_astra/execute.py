@@ -6,9 +6,9 @@ from typing import Any
 
 from pydantic import ValidationError
 
-from app.ai.center_astra.compact import scrub
 from app.ai.center_astra.context import CenterAstraContext
 from app.ai.center_astra.tools.registry import center_astra_tool_spec
+from app.ai.core.results import scrub
 from app.core.errors import ApiError
 from app.core.logger import logger
 

@@ -369,10 +369,15 @@ async def run_guarded_tools(
     tools: list[Any],
     *,
     audience: Audience = "student",
+    session: Any = None,
 ) -> dict[str, Any]:
-    """Screen tool args, run ToolNode, then screen tool results."""
+    """Screen tool args, run the tools, then screen their results.
+
+    ``session`` is the tools' own database session (see ``run_calls``).
+    """
     from langchain_core.messages import AIMessage, ToolMessage
-    from langgraph.prebuilt import ToolNode
+
+    from app.ai.core.action.tool_calls import run_calls
 
     messages = state.get("messages") or []
     last: AIMessage | None = None
@@ -384,11 +389,18 @@ async def run_guarded_tools(
     if not tool_calls:
         return {}
 
-    for call in tool_calls:
-        name = str(call.get("name") or "")
-        raw_args = call.get("args")
-        args = raw_args if isinstance(raw_args, dict) else {}
-        decision = await guard_tool_payload(name=name, args=args, audience=audience)
+    # A round's calls are screened together, so ten cost no more time than one.
+    before = await asyncio.gather(
+        *(
+            guard_tool_payload(
+                name=str(call.get("name") or ""),
+                args=call["args"] if isinstance(call.get("args"), dict) else {},
+                audience=audience,
+            )
+            for call in tool_calls
+        )
+    )
+    for decision in before:
         if decision.action != "pass":
             blocked = [
                 ToolMessage(
@@ -399,35 +411,31 @@ async def run_guarded_tools(
             ]
             return {"messages": blocked, "decision_meta": decision.as_meta()}
 
-    # ToolNode runs a turn's tool calls concurrently, but they share one
-    # AsyncSession. Serialize them: concurrent use can close another call's
-    # transaction (e.g. a nested savepoint) mid-query.
-    tool_lock = asyncio.Lock()
-
-    async def _one_tool_at_a_time(request, execute):
-        async with tool_lock:
-            return await execute(request)
-
-    result = await ToolNode(
-        tools, handle_tool_errors=True, awrap_tool_call=_one_tool_at_a_time
-    ).ainvoke(state)
+    result = await run_calls(tools, state, session)
     out_messages = list(result.get("messages") or [])
+    results = [m for m in out_messages if isinstance(m, ToolMessage)]
+    after = await asyncio.gather(
+        *(
+            guard_tool_payload(
+                name=str(message.name or "tool"),
+                result_text=(
+                    message.content
+                    if isinstance(message.content, str)
+                    else str(message.content)
+                ),
+                audience=audience,
+            )
+            for message in results
+        )
+    )
+    decisions = iter(after)
     cleaned: list[Any] = []
     meta: dict[str, Any] | None = None
     for message in out_messages:
         if not isinstance(message, ToolMessage):
             cleaned.append(message)
             continue
-        text = (
-            message.content
-            if isinstance(message.content, str)
-            else str(message.content)
-        )
-        decision = await guard_tool_payload(
-            name=str(getattr(message, "name", None) or "tool"),
-            result_text=text,
-            audience=audience,
-        )
+        decision = next(decisions)
         if decision.action != "pass":
             meta = decision.as_meta()
             cleaned.append(

@@ -630,7 +630,22 @@ class TopicAnswersIn(BaseModel):
     answers: list[TopicAnswerIn] = Field(min_length=1, max_length=50)
 
 
+class AstraPageEntityIn(BaseModel):
+    """A record the person has open. The server checks they may see it."""
+
+    type: str = Field(min_length=1, max_length=24)
+    id: str = Field(min_length=1, max_length=64)
+
+
+class AstraPageIn(BaseModel):
+    """The page a message was sent from."""
+
+    page: str | None = Field(default=None, max_length=40)
+    entity: AstraPageEntityIn | None = None
+
+
 class TutorThreadCreateIn(BaseModel):
+    context: AstraPageIn | None = None
     subjectId: str | None = None
     topicId: str | None = None
     questionId: str | None = None
@@ -641,6 +656,7 @@ class TutorThreadCreateIn(BaseModel):
 
 
 class TutorMessageIn(BaseModel):
+    context: AstraPageIn | None = None
     content: str = Field(min_length=1, max_length=8000)
 
 
@@ -679,6 +695,13 @@ class RagReindexIn(BaseModel):
     entityId: str | None = None
 
 
+class TutorMemoryUpdateIn(BaseModel):
+    """New words for a memory, or ``renew`` to keep it for longer."""
+
+    text: str | None = Field(default=None, min_length=3, max_length=300)
+    renew: bool = False
+
+
 class TutorReplayIn(BaseModel):
     checkpointId: str = Field(min_length=1)
 
@@ -689,11 +712,13 @@ class TutorForkIn(BaseModel):
 
 
 class AdminAstraThreadCreateIn(BaseModel):
+    context: AstraPageIn | None = None
     title: str | None = Field(default=None, max_length=120)
     firstMessage: str | None = Field(default=None, max_length=8000)
 
 
 class AdminAstraMessageIn(BaseModel):
+    context: AstraPageIn | None = None
     content: str = Field(min_length=1, max_length=8000)
 
 
@@ -713,11 +738,13 @@ class AdminAstraResumeIn(BaseModel):
 
 
 class CenterAstraThreadCreateIn(BaseModel):
+    context: AstraPageIn | None = None
     title: str | None = Field(default=None, max_length=120)
     firstMessage: str | None = Field(default=None, max_length=8000)
 
 
 class CenterAstraMessageIn(BaseModel):
+    context: AstraPageIn | None = None
     content: str = Field(min_length=1, max_length=8000)
 
 

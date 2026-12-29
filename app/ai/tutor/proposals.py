@@ -16,6 +16,7 @@ from app.ai.core.proposals import (
     resume_command as _resume_command,
 )
 from app.core.errors import ApiError
+from app.services.tutor_memory import MAX_LENGTH
 
 # Scalar fields a student may change on the approval card. Keys absent from
 # ``args`` are omitted. Destructive tools omit the list entirely.
@@ -36,6 +37,7 @@ _EDITABLE: EditableMap = {
         ("targetExam", "Exam", "string", False, 16),
         ("targetDate", "Exam date", "string", False, 40),
     ),
+    "remember": (("text", "What to remember", "string", True, MAX_LENGTH),),
     "set_study_plan_item_status": (("status", "Status", "string", True, 20),),
 }
 
@@ -56,7 +58,11 @@ def resolve_resume_args(pending: dict[str, Any], args: dict | None) -> dict:
     tool = pending.get("tool")
     if not isinstance(tool, str) or not tool:
         raise ApiError(400, "Invalid action payload")
+    from app.ai.tutor.tools.memory import REMEMBER, validated_memory
     from app.ai.tutor.tools.study_plan import parse_validated_args
+
+    if tool == REMEMBER:
+        return validated_memory(merged)
 
     return parse_validated_args(tool, merged)
 

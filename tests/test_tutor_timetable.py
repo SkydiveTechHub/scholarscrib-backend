@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 from contextlib import contextmanager
 from types import SimpleNamespace as NS
+from unittest.mock import AsyncMock
 
 import pytest
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
@@ -65,7 +66,7 @@ def row(day=1, subject="maths", **extra) -> dict:
 
 def ctx(tier="PREMIUM") -> TutorToolContext:
     return TutorToolContext(
-        session=object(),  # type: ignore[arg-type]
+        session=AsyncMock(),  # type: ignore[arg-type]
         user_id="student-1",
         class_level="SS1",
         track="SCIENCE",
@@ -352,7 +353,7 @@ class Scripted:
     def bind_tools(self, _tools):
         return self
 
-    def invoke(self, _messages):
+    async def ainvoke(self, _messages, **_kwargs):
         return AIMessage(
             content="",
             tool_calls=[

@@ -55,6 +55,11 @@ def admin_tool_spec(name: str) -> AdminToolSpec | None:
     return _SPECS.get(name)
 
 
+def is_change(name: str) -> bool:
+    spec = _SPECS.get(name)
+    return spec is not None and spec.mutating
+
+
 def admin_tool_names() -> set[str]:
     return set(_SPECS)
 

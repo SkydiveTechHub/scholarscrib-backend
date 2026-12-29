@@ -35,6 +35,8 @@ from app.api.deps import StudentPrincipal, require_feature, require_student
 from app.api.responses import (
     OkOut,
     TutorCheckpointHistoryOut,
+    TutorMemoriesOut,
+    TutorMemoryOut,
     TutorMessagesOut,
     TutorPostMessageOut,
     TutorStreamStopOut,
@@ -46,6 +48,7 @@ from app.api.schemas import (
     TutorActionResumeIn,
     TutorFeedbackIn,
     TutorForkIn,
+    TutorMemoryUpdateIn,
     TutorMessageIn,
     TutorReplayIn,
     TutorStreamStopIn,
@@ -53,6 +56,11 @@ from app.api.schemas import (
     TutorUiEventIn,
 )
 from app.database.db import AnSession
+from app.services.tutor_memory import (
+    DeleteTutorMemoryService,
+    ListTutorMemoriesService,
+    UpdateTutorMemoryService,
+)
 
 router = APIRouter(
     prefix="/tutor",
@@ -87,7 +95,7 @@ async def create_thread_stream(
     prepared, existing_thread_id = await prepare_new_thread_stream(
         session, student.id, body, tier=student.tier
     )
-    run = start_new_thread_run(
+    run = await start_new_thread_run(
         prepared, student.id, existing_thread_id=existing_thread_id
     )
     return await sse_response(run.iter_after(0))
@@ -163,7 +171,12 @@ async def post_message_stream(
     student: Annotated[StudentPrincipal, Depends(require_student)],
 ):
     run = await start_message_run(
-        session, student.id, thread_id, body.content, tier=student.tier
+        session,
+        student.id,
+        thread_id,
+        body.content,
+        tier=student.tier,
+        context=body.context,
     )
     return await sse_response(run.iter_after(0))
 
@@ -295,6 +308,35 @@ async def thread_fork(
         user_id=student.id,
         question=body.question,
     )
+
+
+@router.get("/memories", response_model=TutorMemoriesOut)
+async def list_memories(
+    session: AnSession,
+    student: Annotated[StudentPrincipal, Depends(require_student)],
+):
+    return await ListTutorMemoriesService(session, student.id).process()
+
+
+@router.patch("/memories/{memory_id}", response_model=TutorMemoryOut)
+async def update_memory(
+    memory_id: str,
+    body: TutorMemoryUpdateIn,
+    session: AnSession,
+    student: Annotated[StudentPrincipal, Depends(require_student)],
+):
+    return await UpdateTutorMemoryService(
+        session, student.id, memory_id, text=body.text, renew=body.renew
+    ).process()
+
+
+@router.delete("/memories/{memory_id}", response_model=OkOut)
+async def delete_memory(
+    memory_id: str,
+    session: AnSession,
+    student: Annotated[StudentPrincipal, Depends(require_student)],
+):
+    return await DeleteTutorMemoryService(session, student.id, memory_id).process()
 
 
 @router.post("/messages/{message_id}/feedback", response_model=OkOut)

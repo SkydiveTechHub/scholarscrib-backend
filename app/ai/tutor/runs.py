@@ -32,7 +32,11 @@ class RunLog(BaseRunLog):
         async with async_session() as session:
             await session.execute(
                 update(ChatThread)
-                .where(ChatThread.id == self.thread_id)
+                .where(
+                    ChatThread.id == self.thread_id,
+                    # The chat may have been claimed by a newer run.
+                    ChatThread.active_run["runId"].astext == self.run.run_id,
+                )
                 .values(active_run=active_run, run_events=run_events)
             )
             await session.commit()
